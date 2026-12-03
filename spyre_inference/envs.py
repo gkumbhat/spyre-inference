@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     SPYRE_COMPILE_GUARD: str = "warn"
     SPYRE_ATTN_PROFILING: bool = False
     SPYRE_ATTN_QUERY_BUCKETS: str | None = None
+    SPYRE_ENCODER_RAGGED: bool = False
     SPYRE_ATTN_NUM_SEQS_BUCKETS: str | None = None
     SPYRE_ATTN_MAX_CORES: int = 0
     SPYRE_JAGGED_DECODE: bool = True
@@ -84,6 +85,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Comma-separated query_len buckets to record, unset uses the default buckets
     # [1] + multiples of min(512, max_num_batched_tokens) up to max_num_batched_tokens.
     "SPYRE_ATTN_QUERY_BUCKETS": lambda: os.getenv("SPYRE_ATTN_QUERY_BUCKETS"),
+    # When "1", encoder (pooling) steps never take the rectangular path: no rectangles are
+    # declared and every step runs the ragged groups, all of them warmed. For measuring the
+    # two paths on the same configuration; off by default.
+    "SPYRE_ENCODER_RAGGED": lambda: bool(int(os.getenv("SPYRE_ENCODER_RAGGED", "0"))),
     # Comma-separated num_seqs buckets for the batched decode kernel, unset uses the
     # default buckets of powers of two from 1 up to max_num_seqs.
     "SPYRE_ATTN_NUM_SEQS_BUCKETS": lambda: os.getenv("SPYRE_ATTN_NUM_SEQS_BUCKETS"),
