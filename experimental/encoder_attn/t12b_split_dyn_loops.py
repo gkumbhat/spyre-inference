@@ -8,7 +8,8 @@ rows sits inside a loop over row tiles:
   attn   for_each_tile over 512-row bins: SDPA on one bin [1, H, 512, D] per trip
   post   for_each_tile over 256-row tiles: a @ wo + x
 
-Variants (argv[1], comma list): proj, C, A-dyn, D. argv[2] rows, argv[3] body granularity. Same block, seeds, rows and reference as T12.
+Variants (argv[1], comma list): proj, C, A-dyn, D, E (one loop, whole layer per bin), E-qkv.
+T12_PROFILE=1 adds device time (profiler build). argv[2] rows, argv[3] body granularity. Same block, seeds, rows and reference as T12.
 """
 
 import statistics
@@ -38,6 +39,7 @@ BODY = {"min": max(2 * GRAN, 512), "max": 2048, "granularity": GRAN}
 MROWS = E // 64  # key-pad mask rows per bin, stored [bins * 8, 64]
 MASK = {"min": BODY["min"] // 64, "max": 2048 // 64, "granularity": GRAN // 64}
 ITERS = 20
+PROFILE = __import__("os").environ.get("T12_PROFILE") == "1"
 
 
 def graphs():
@@ -123,6 +125,34 @@ def post(a, x, wo):
     return y
 
 
+def block_loop(x, m, wq, wk, wv, wo):
+    """E: one loop over 512-row bins; the body is the whole layer for one bin."""
+
+    def body(_, t):
+        xt, mt, wq, wk, wv, wo = t
+        q, k, v = ((xt @ w_).view(1, E, H, D).transpose(1, 2) for w_ in (wq, wk, wv))
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=mt.reshape(1, 1, 1, E), scale=S)
+        return None, a.transpose(1, 2).reshape(E, HID) @ wo + xt
+
+    _, y = for_each_tile(body, (x, m, wq, wk, wv, wo), dims=(0, Slice(0, MROWS), None, None, None, None),
+                         tile_size=E, out_dim=0)
+    return y
+
+
+def block_loop_qkv(x, m, wqkv, wo):
+    """E-qkv: E with one [HID, 3 * HID] projection."""
+
+    def body(_, t):
+        xt, mt, wqkv, wo = t
+        qkv = xt @ wqkv
+        q, k, v = (qkv[:, i * HID:(i + 1) * HID].reshape(1, E, H, D).transpose(1, 2) for i in range(3))
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=mt.reshape(1, 1, 1, E), scale=S)
+        return None, a.transpose(1, 2).reshape(E, HID) @ wo + xt
+
+    _, y = for_each_tile(body, (x, m, wqkv, wo), dims=(0, Slice(0, MROWS), None, None), tile_size=E, out_dim=0)
+    return y
+
+
 def fused(x, m, wq, wk, wv, wo):
     return post(attn(*proj(x, wq, wk, wv), m), x, wo)
 
@@ -152,7 +182,9 @@ def main():
         return encoder_key_pad_mask(E, [N] * (r // E), torch.float16).reshape(r // 64, 64)
 
     c = dict(dynamic=False, fullgraph=True)
-    proj_d, attn_d, post_d, fused_d, walk_d = (torch.compile(f, **c) for f in (proj, attn, post, fused, walk_attn))
+    proj_d, attn_d, post_d, fused_d, walk_d, loop_d, loopqkv_d = (
+        torch.compile(f, **c) for f in (proj, attn, post, fused, walk_attn, block_loop, block_loop_qkv))
+    wqkv = convert(torch.cat(w_cpu[:3], dim=1), DEV)
 
     def setup(name, r):
         x = dyn_upload(x_cpu[:r], BODY)
@@ -161,6 +193,10 @@ def main():
             return (lambda: proj_d(x, *w[:3])), 1, "proj"
         if name == "C":
             return (lambda: post_d(attn_d(*proj_d(x, *w[:3]), m), x, w[3])), 3, "block"
+        if name == "E":
+            return (lambda: loop_d(x, m, *w)), 1, "block"
+        if name == "E-qkv":
+            return (lambda: loopqkv_d(x, m, wqkv, w[3])), 1, "block"
         if name == "D":
             return (lambda: post_d(walk_d(*proj_d(x, *w[:3]), m), x, w[3])), 3, "block"
         if name == "A-dyn":
@@ -181,6 +217,16 @@ def main():
                 else:
                     err = (out.cpu().float()[real(r)] - refs[r][1][real(r)]).abs().max().item()
                 res = f"{t:.3f} ms, err {err:.4f}, new graphs {graphs() - before}, calls/layer {calls}"
+                if PROFILE:
+                    from torch.profiler import ProfilerActivity, profile
+
+                    with fx_config.patch(backed_size_oblivious=True), profile(
+                            activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1]) as prof:
+                        for _ in range(5):
+                            fn()
+                            torch.spyre.synchronize()
+                    dev = sum(e.self_device_time_total for e in prof.key_averages()) / 5 / 1e3
+                    res += f", device {dev:.3f} ms"
             except Exception as ex:  # noqa: BLE001
                 res = f"FAILED {type(ex).__name__}: {' '.join(str(ex).split())[:400]}"
             print(f"  {name:6s} rows={r:4d}: {res}", flush=True)
