@@ -52,6 +52,7 @@ from vllm.model_executor.layers.attention.attention import Attention
 from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.attention.backend import AttentionLayer, AttentionType
 
+from spyre_inference import envs
 from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyreAttentionBackend,
@@ -226,16 +227,36 @@ def _encoder_rect_kernel(
     q = query.view(width, extent, num_heads, head_size).transpose(1, 2)
     k = key.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
     v = value.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
-    attn = F.scaled_dot_product_attention(
-        q,
-        k,
-        v,
-        attn_mask=mask,
-        scale=scale,
-        is_causal=False,
-        enable_gqa=(num_heads != num_kv_heads),
-    )
+    if envs.SPYRE_ENCODER_OWN_ATTN and encoder_attn_fits_untiled(extent, num_heads, num_kv_heads):
+        attn = _untiled_attention(q, k, v, mask, scale)
+    else:
+        attn = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=mask,
+            scale=scale,
+            is_causal=False,
+            enable_gqa=(num_heads != num_kv_heads),
+        )
     return attn.transpose(1, 2).reshape(width * extent, num_heads, head_size)
+
+
+# Body-2048 rectangles whose whole KV block stays on chip, at head size 64: the planner's
+# untiled set (pinned in test_sdpa_plans_are_pinned) is exactly heads * extent <= 6144.
+_UNTILED_HEADS_X_EXTENT = 6144
+
+
+def encoder_attn_fits_untiled(extent: int, num_heads: int, num_kv_heads: int) -> bool:
+    return num_heads == num_kv_heads and num_heads * extent <= _UNTILED_HEADS_X_EXTENT
+
+
+def _untiled_attention(q, k, v, mask, scale):
+    """One-block softmax attention as plain ops, the sequence torch-spyre's SDPA emits
+    when it does not tile: no planner, so a planner change cannot move it."""
+    scores = torch.matmul(q.contiguous() * scale, k.transpose(-1, -2).contiguous()) + mask
+    probs = torch.exp(scores - torch.amax(scores, dim=-1).unsqueeze(-1)).contiguous()
+    return torch.matmul(probs, v) / probs.sum(dim=-1).unsqueeze(-1)
 
 
 def _encoder_rect_kernel_out(

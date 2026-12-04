@@ -34,7 +34,9 @@ from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     _alignment_units_for,
     _encoder_gather_kernel,
     _encoder_sdpa_kernel,
+    _untiled_attention,
     build_encoder_plan,
+    encoder_attn_fits_untiled,
     encoder_index_dtype,
     encoder_key_pad_mask,
     encoder_row_table,
@@ -1052,3 +1054,19 @@ def test_fast_and_ragged_paths_agree(
         outlier_atol=0.6,
         outlier_rtol=0.4,
     )
+
+
+def test_untiled_attention_matches_sdpa():
+    torch.manual_seed(0)
+    width, extent, heads = 2, 128, 4
+    q, k, v = (torch.randn(width, heads, extent, 64) for _ in range(3))
+    mask = encoder_key_pad_mask(extent, [100, 64], torch.float32)
+    ref = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=0.125)
+    torch.testing.assert_close(_untiled_attention(q, k, v, mask, 0.125), ref)
+
+
+def test_untiled_rule_matches_the_pinned_planner_table():
+    from tests.models.test_bert_split_qkv import _EXPECTED_SDPA_PLANS
+
+    for (extent, _, heads), plan in _EXPECTED_SDPA_PLANS.items():
+        assert encoder_attn_fits_untiled(extent, heads, heads) == (plan == (1, 1, 1, 1))
