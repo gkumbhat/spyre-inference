@@ -310,3 +310,31 @@ def test_planner_groups_only_kv_tiled_rectangles():
     assert grouped_rectangles(rects, 16, 16, 64) == {(4, 512)}  # e5-large, bge-reranker-large
     assert grouped_rectangles(rects, 12, 12, 64) == set()  # granite-embedding
     assert grouped_rectangles([(64, 8), (128, 4)], 16, 16, 64) == set()  # all-roberta, L 128
+
+
+# torch-spyre's SDPA plan per body-2048 rectangle (extent, width) and head count, as
+# (kv_blocks, q_tiles, head_tiles, batch_tiles). Encoder throughput rests on these: a change
+# after a torch-spyre bump is a silent perf shift, so it fails here first. Update on purpose.
+_UNTILED = (1, 1, 1, 1)
+_EXPECTED_SDPA_PLANS = {
+    **{(e, w, h): _UNTILED for e, w in [(64, 32), (128, 16), (256, 8)] for h in (6, 8, 12, 16)},
+    **{(512, 4, h): _UNTILED for h in (6, 8, 12)},
+    (512, 4, 16): (2, 1, 1, 1),
+    (1024, 2, 6): _UNTILED,
+    (1024, 2, 8): (2, 1, 1, 1),
+    (1024, 2, 12): (4, 1, 1, 1),
+    (1024, 2, 16): (4, 1, 1, 1),
+    (2048, 1, 6): (4, 1, 1, 1),
+    (2048, 1, 8): (4, 1, 1, 1),
+    (2048, 1, 12): (8, 1, 1, 1),
+    (2048, 1, 16): (8, 1, 1, 1),
+}
+
+
+@pytest.mark.parametrize("block_mask", [False, True], ids=["key_pad", "block_diag"])
+def test_sdpa_plans_are_pinned(block_mask):
+    got = {
+        (e, w, h): bert.sdpa_plan(w, e, h, h, 64, (w, 1, e, e) if block_mask else None)
+        for e, w, h in _EXPECTED_SDPA_PLANS
+    }
+    assert got == _EXPECTED_SDPA_PLANS

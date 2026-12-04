@@ -124,7 +124,16 @@ def split_bert_qkv(model: nn.Module) -> None:
 _GROUPS = 2
 
 
-def _kv_tiled(width: int, extent: int, heads: int, kv_heads: int, head_dim: int) -> bool:
+def sdpa_plan(
+    width: int,
+    extent: int,
+    heads: int,
+    kv_heads: int,
+    head_dim: int,
+    mask_shape: tuple[int, ...] | None = None,
+) -> tuple[int, int, int, int]:
+    """torch-spyre's SDPA tiling for an encoder rectangle: ``(kv_blocks, q_tiles, head_tiles,
+    batch_tiles)``. The mask defaults to the rectangle's key-pad ``[W, 1, 1, E]``."""
     from torch_spyre._inductor import config, decompositions
 
     q, kv = width * heads * extent * head_dim, width * kv_heads * extent * head_dim
@@ -138,11 +147,15 @@ def _kv_tiled(width: int, extent: int, heads: int, kv_heads: int, head_dim: int)
         element_size=2,
         num_cores=config.sencores,
         lx_budget_bytes=decompositions._sdpa_lx_budget_bytes(),
-        mask_shapes=((width, 1, 1, extent),),
+        mask_shapes=(mask_shape or (width, 1, 1, extent),),
         # The view(B, L, H, D).transpose(1, 2) head axis is never dense: head tiles stage via HBM.
         head_tile_staging_bytes=2 * (q + 2 * kv) * 2,
     )
-    return plan.num_kv_blocks * plan.num_q_tiles * plan.num_head_tiles * plan.num_batch_tiles > 1
+    return (plan.num_kv_blocks, plan.num_q_tiles, plan.num_head_tiles, plan.num_batch_tiles)
+
+
+def _kv_tiled(width: int, extent: int, heads: int, kv_heads: int, head_dim: int) -> bool:
+    return sdpa_plan(width, extent, heads, kv_heads, head_dim) != (1, 1, 1, 1)
 
 
 def grouped_rectangles(
