@@ -154,6 +154,11 @@ def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -
         if extent * width in bodies:
             with forced_plan(rect=(extent, width)):
                 _dummy_run(runner, extent * width, skip_attn=False)
+            # The bin-packed mask is [W, 1, E, E], a different block graph. The planner
+            # never packs into a one-lane rectangle.
+            if envs.SPYRE_ENCODER_BINPACK and width > 1:
+                with forced_plan(rect=(extent, width), packed=True):
+                    _dummy_run(runner, extent * width, skip_attn=False)
     for body, groups in tables.tier_groups:
         if groups and body in bodies:
             with forced_plan(ragged=True):
