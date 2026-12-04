@@ -40,6 +40,7 @@ from vllm.model_executor.models.bert import (
     BertSpladeSparseEmbeddingModel,
 )
 
+from spyre_inference import envs
 from spyre_inference.custom_ops.lazy_compile import CompileOutermost
 from spyre_inference.custom_ops.linear import SpyreUnquantizedLinearMethod, spyre_linear_t
 from spyre_inference.models._token_type import (
@@ -48,6 +49,7 @@ from spyre_inference.models._token_type import (
 )
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     _encoder_rect_kernel,
+    encoder_attn_fits_untiled,
     encoder_grid,
     encoder_inline_active,
 )
@@ -165,6 +167,14 @@ def grouped_rectangles(
     if heads % _GROUPS or kv_heads % _GROUPS:
         return frozenset()
     g = _GROUPS
+    if envs.SPYRE_ENCODER_OWN_ATTN:
+        # Our own rule, not the planner's plan: group where a head group fits untiled.
+        return frozenset(
+            (width, extent)
+            for extent, width in rectangles
+            if not encoder_attn_fits_untiled(extent, heads, kv_heads)
+            and encoder_attn_fits_untiled(extent, heads // g, kv_heads // g)
+        )
     return frozenset(
         (width, extent)
         for extent, width in rectangles
