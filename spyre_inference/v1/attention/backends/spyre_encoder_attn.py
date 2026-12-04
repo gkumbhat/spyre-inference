@@ -229,6 +229,8 @@ def _encoder_rect_kernel(
     v = value.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
     if envs.SPYRE_ENCODER_OWN_ATTN and encoder_attn_fits_untiled(extent, num_heads, num_kv_heads):
         attn = _untiled_attention(q, k, v, mask, scale)
+    elif envs.SPYRE_ENCODER_OWN_ATTN and encoder_attn_fits_tiled(extent, num_heads, num_kv_heads):
+        attn = _tiled_attention(q, k, v, mask, scale)
     else:
         attn = F.scaled_dot_product_attention(
             q,
@@ -257,6 +259,52 @@ def _untiled_attention(q, k, v, mask, scale):
     scores = torch.matmul(q.contiguous() * scale, k.transpose(-1, -2).contiguous()) + mask
     probs = torch.exp(scores - torch.amax(scores, dim=-1).unsqueeze(-1)).contiguous()
     return torch.matmul(probs, v) / probs.sum(dim=-1).unsqueeze(-1)
+
+
+# KV block of the own tiled loop: 256 matches SDPA on every tiled rectangle; 128 and 512 are slower.
+_OWN_KV_BLOCK = 256
+
+
+def encoder_attn_fits_tiled(extent: int, num_heads: int, num_kv_heads: int) -> bool:
+    return num_heads == num_kv_heads and extent % _OWN_KV_BLOCK == 0
+
+
+def _tiled_attention(q, k, v, mask, scale):
+    """Online softmax over 256-key blocks of the sequence dim, the loop body torch-spyre's SDPA
+    emits when its planner KV-tiles, at a fixed block instead of a planned one."""
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    def body(carry, tiles):
+        run_max, run_den, run_out = carry
+        q_blk, k_blk, v_blk, m_blk = tiles
+        scores = torch.matmul(q_blk, k_blk.transpose(-1, -2).contiguous()) + m_blk
+        block_max = torch.amax(scores, dim=-1)
+        correction = torch.exp(torch.clamp_max(run_max - block_max, 0.0))
+        new_max = torch.maximum(run_max, block_max)
+        probs = torch.exp(scores - new_max.unsqueeze(-1))
+        new_den = run_den * correction + probs.sum(dim=-1)
+        new_out = run_out * correction.unsqueeze(-1) + torch.matmul(probs.contiguous(), v_blk)
+        return (new_max, new_den, new_out), None
+
+    # Head-major q and carries: a carry with q's [B, L, H, D] strides leaves the out-proj an
+    # unreadable view. Reduced [..., L] max/sum carries, built as SDPA does (amax of a 64-wide dim).
+    q = q.contiguous()
+    acc = (*q.shape[:-1], 64)
+    init = (
+        torch.full(acc, float("-inf"), device=q.device, dtype=q.dtype).amax(dim=-1),
+        torch.zeros(acc, device=q.device, dtype=q.dtype).amax(dim=-1),
+        torch.zeros_like(q),
+    )
+    (_, den, out), _ = for_each_tile(
+        body,
+        (q * scale, k, v, mask),
+        dims=(None, -2, -2, -1),
+        tile_size=_OWN_KV_BLOCK,
+        init=init,
+    )
+    # Materialize [B, L, H, D] as SDPA does: the out-proj cannot read the loop's head-major
+    # result through a [B*L, H*D] view.
+    return (out / den.unsqueeze(-1)).transpose(1, 2).contiguous().transpose(1, 2)
 
 
 def _encoder_rect_kernel_out(

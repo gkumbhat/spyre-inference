@@ -85,8 +85,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Comma-separated query_len buckets to record, unset uses the default buckets
     # [1] + multiples of min(512, max_num_batched_tokens) up to max_num_batched_tokens.
     "SPYRE_ATTN_QUERY_BUCKETS": lambda: os.getenv("SPYRE_ATTN_QUERY_BUCKETS"),
-    # Encoder rectangles attend with our own plain-op softmax instead of torch-spyre's SDPA
-    # (and its tiling planner) where the whole KV fits untiled; elsewhere SDPA as before.
+    # Encoder rectangles attend with our own kernels instead of torch-spyre's SDPA and its
+    # tiling planner: plain ops where the whole KV fits untiled, else a fixed 256-key loop.
     "SPYRE_ENCODER_OWN_ATTN": lambda: bool(int(os.getenv("SPYRE_ENCODER_OWN_ATTN", "0"))),
     # Comma-separated num_seqs buckets for the batched decode kernel, unset uses the
     # default buckets of powers of two from 1 up to max_num_seqs.
