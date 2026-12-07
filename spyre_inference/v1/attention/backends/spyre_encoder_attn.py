@@ -227,9 +227,10 @@ def _encoder_rect_kernel(
     q = query.view(width, extent, num_heads, head_size).transpose(1, 2)
     k = key.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
     v = value.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
-    if envs.SPYRE_ENCODER_OWN_ATTN and encoder_attn_fits_untiled(extent, num_heads, num_kv_heads):
+    own = envs.SPYRE_ENCODER_OWN_ATTN and mask is not None
+    if own and encoder_attn_fits_untiled(extent, num_heads, num_kv_heads):
         attn = _untiled_attention(q, k, v, mask, scale)
-    elif envs.SPYRE_ENCODER_OWN_ATTN and encoder_attn_fits_tiled(extent, num_heads, num_kv_heads):
+    elif own and encoder_attn_fits_tiled(extent, num_heads, num_kv_heads):
         attn = _tiled_attention(q, k, v, mask, scale)
     else:
         attn = F.scaled_dot_product_attention(
