@@ -37,7 +37,9 @@ from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     _tiled_attention,
     _untiled_attention,
     build_encoder_plan,
+    encoder_attn_fits_tiled,
     encoder_attn_fits_untiled,
+    encoder_attn_tiled_in_one_chunk,
     encoder_index_dtype,
     encoder_key_pad_mask,
     encoder_row_table,
@@ -1066,17 +1068,35 @@ def test_untiled_attention_matches_sdpa():
     torch.testing.assert_close(_untiled_attention(q, k, v, mask, 0.125), ref)
 
 
-def test_tiled_attention_matches_sdpa():
+# heads 4: one chunk; heads 64: one lane per chunk, as on a body past 2048 rows.
+@pytest.mark.parametrize("heads", [4, 64])
+def test_tiled_attention_matches_sdpa(heads):
     torch.manual_seed(0)
-    width, extent, heads = 2, 512, 4
+    width, extent = 2, 512
     q, k, v = (torch.randn(width, extent, heads, 64).transpose(1, 2) for _ in range(3))
     mask = encoder_key_pad_mask(extent, [500, 260], torch.float32)
     ref = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=0.125)
     torch.testing.assert_close(_tiled_attention(q, k, v, mask, 0.125), ref, atol=1e-5, rtol=1e-4)
 
 
-def test_untiled_rule_matches_the_pinned_planner_table():
-    from tests.models.test_bert_split_qkv import _EXPECTED_SDPA_PLANS
+def test_tiled_loop_takes_a_lane_whose_key_block_fits():
+    assert encoder_attn_tiled_in_one_chunk(2, 1024, 16)  # body 2048: one chunk, as before
+    assert not encoder_attn_tiled_in_one_chunk(4, 1024, 16)  # body 4096: lane chunks
+    assert encoder_attn_fits_tiled(2048, 16, 16)
+    assert not encoder_attn_fits_tiled(4096, 16, 16)  # would split query rows: SDPA instead
+    assert encoder_attn_fits_tiled(4096, 8, 8)  # one head group of the same lane
 
-    for (extent, _, heads), plan in _EXPECTED_SDPA_PLANS.items():
-        assert encoder_attn_fits_untiled(extent, heads, heads) == (plan == (1, 1, 1, 1))
+
+@pytest.mark.parametrize("body", [2048, 4096, 8192])
+def test_untiled_rule_matches_the_planner(body):
+    from spyre_inference.models.bert import sdpa_plan
+
+    for extent in (64, 128, 256, 512, 1024, 2048):
+        for heads in (6, 8, 12, 16):
+            width = body // extent
+            untiled = sdpa_plan(width, extent, heads, heads, 64) == (1, 1, 1, 1)
+            assert encoder_attn_fits_untiled(width, extent, heads, heads) == untiled, (
+                width,
+                extent,
+                heads,
+            )
