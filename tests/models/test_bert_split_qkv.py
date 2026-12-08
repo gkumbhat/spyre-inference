@@ -28,6 +28,7 @@ from vllm.model_executor.model_loader.utils import (
 from vllm.model_executor.models.bert import BertAttention, BertModel, BertSelfAttention
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from spyre_inference import envs
 from spyre_inference.models import _ADAPTED_MODULES, bert, spyre_models
 from spyre_inference.models.bert import SpyreSplitQKVMixin, grouped_rectangles, split_bert_qkv
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
@@ -310,6 +311,23 @@ def test_planner_groups_only_kv_tiled_rectangles():
     assert grouped_rectangles(rects, 16, 16, 64) == {(4, 512)}  # e5-large, bge-reranker-large
     assert grouped_rectangles(rects, 12, 12, 64) == set()  # granite-embedding
     assert grouped_rectangles([(64, 8), (128, 4)], 16, 16, 64) == set()  # all-roberta, L 128
+
+
+def test_own_rule_groups_where_half_the_heads_fit(monkeypatch):
+    monkeypatch.setattr(envs, "SPYRE_ENCODER_OWN_ATTN", True)
+    body_2048 = [(64, 32), (128, 16), (256, 8), (512, 4), (1024, 2), (2048, 1)]
+    assert grouped_rectangles(body_2048, 16, 16, 64) == {(4, 512)}
+    assert grouped_rectangles(body_2048, 12, 12, 64) == {(2, 1024)}
+    # Past 2048 rows a whole step's scores count, and heads split before the loop splits lanes.
+    body_4096 = [(128, 32), (256, 16), (512, 8), (1024, 4), (2048, 2), (4096, 1)]
+    assert grouped_rectangles(body_4096, 16, 16, 64) == {
+        (16, 256),
+        (8, 512),
+        (4, 1024),
+        (2, 2048),
+        (1, 4096),
+    }
+    assert grouped_rectangles(body_4096, 12, 12, 64) == {(8, 512), (4, 1024), (2, 2048), (1, 4096)}
 
 
 # torch-spyre's SDPA plan per body-2048 rectangle (extent, width) and head count, as

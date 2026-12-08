@@ -50,6 +50,7 @@ from spyre_inference.models._token_type import (
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     _encoder_rect_kernel,
     encoder_attn_fits_untiled,
+    encoder_attn_tiled_in_one_chunk,
     encoder_grid,
     encoder_inline_active,
 )
@@ -168,12 +169,16 @@ def grouped_rectangles(
         return frozenset()
     g = _GROUPS
     if envs.SPYRE_ENCODER_OWN_ATTN:
-        # Our own rule, not the planner's plan: group where a head group fits untiled.
+        # Our own rule, not the planner's plan: group where a head group fits untiled, or where
+        # all heads would split the loop into lane chunks (splitting heads measured faster).
         return frozenset(
             (width, extent)
             for extent, width in rectangles
-            if not encoder_attn_fits_untiled(extent, heads, kv_heads)
-            and encoder_attn_fits_untiled(extent, heads // g, kv_heads // g)
+            if not encoder_attn_fits_untiled(width, extent, heads, kv_heads)
+            and (
+                encoder_attn_fits_untiled(width, extent, heads // g, kv_heads // g)
+                or not encoder_attn_tiled_in_one_chunk(width, extent, heads)
+            )
         )
     return frozenset(
         (width, extent)
