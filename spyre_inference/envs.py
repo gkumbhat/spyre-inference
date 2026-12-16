@@ -86,7 +86,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # [1] + multiples of min(512, max_num_batched_tokens) up to max_num_batched_tokens.
     "SPYRE_ATTN_QUERY_BUCKETS": lambda: os.getenv("SPYRE_ATTN_QUERY_BUCKETS"),
     # Encoder rectangles attend with our own kernels instead of torch-spyre's SDPA and its
-    # tiling planner: plain ops where the whole KV fits untiled, else a fixed 256-key loop.
+    # tiling planner, each form chosen by whether the step's scores fit in LX.
     "SPYRE_ENCODER_OWN_ATTN": lambda: bool(int(os.getenv("SPYRE_ENCODER_OWN_ATTN", "0"))),
     # Core cap for the attention compile only, leaving the rest of the model on all 32.
     # "0" (default) lets the LX path pick its own cap and leaves the others uncapped.
