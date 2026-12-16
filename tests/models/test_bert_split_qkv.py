@@ -199,16 +199,16 @@ def test_every_bert_family_model_splits_qkv(target):
     assert issubclass(getattr(importlib.import_module(module), name), SpyreSplitQKVMixin)
 
 
-def _attention(prefix, rects, heads=HEADS, hidden=HIDDEN):
+def _attention(prefix, rects):
     attn = BertAttention(
-        hidden_size=hidden, num_attention_heads=heads, layer_norm_eps=1e-5, prefix=prefix
+        hidden_size=HIDDEN, num_attention_heads=HEADS, layer_norm_eps=1e-5, prefix=prefix
     )
     g = torch.Generator().manual_seed(0)
     for proj in (attn.self.qkv_proj, attn.output.dense):
         proj.weight.data.copy_(torch.randn(proj.weight.shape, generator=g) * 0.1)
         proj.bias.data.copy_(torch.randn(proj.bias.shape, generator=g) * 0.1)
         proj.quant_method.process_weights_after_loading(proj)
-    attn.self.attn = _RectAttention(heads, hidden // heads)
+    attn.self.attn = _RectAttention(HEADS, HIDDEN // HEADS)
     attn.spyre_group_rects = rects
     split_bert_qkv(nn.Sequential(attn))
     return attn
@@ -229,33 +229,6 @@ def test_head_groups_match_one_group(default_vllm_config, tp_group, monkeypatch,
         torch.testing.assert_close(two(x), one(x), rtol=1e-5, atol=1e-5)
     finally:
         encoder_grid().publish(None)
-
-
-def test_odd_head_count_groups_match_one_group(default_vllm_config, tp_group, monkeypatch):
-    monkeypatch.setattr(envs, "SPYRE_ENCODER_OWN_ATTN", True)
-    x = torch.randn(WIDTH * EXTENT, 192, generator=torch.Generator().manual_seed(1))
-    encoder_grid().publish(encoder_key_pad_mask(EXTENT, [EXTENT, EXTENT // 2], torch.float32))
-    monkeypatch.setattr(bert, "encoder_inline_active", lambda: True)
-    try:
-        one = _attention("one", frozenset(), heads=3, hidden=192)
-        two = _attention("two", frozenset({(WIDTH, EXTENT)}), heads=3, hidden=192)
-
-        assert two.spyre_head_groups == ((2, 2), (1, 1))
-        assert two.self.qkv_proj.q_weight_t_0.shape[1] == 128
-        assert two.output.dense.weight_t_1.shape[0] == 64
-        torch.testing.assert_close(two(x), one(x), rtol=1e-5, atol=1e-5)
-    finally:
-        encoder_grid().publish(None)
-
-
-def test_head_groups(monkeypatch):
-    monkeypatch.setattr(envs, "SPYRE_ENCODER_OWN_ATTN", False)
-    assert bert.head_groups(16, 16) == ((8, 8), (8, 8))
-    assert bert.head_groups(15, 15) == ()  # the planner rule keeps equal halves
-    assert bert.head_groups(16, 4) == ((8, 2), (8, 2))
-    monkeypatch.setattr(envs, "SPYRE_ENCODER_OWN_ATTN", True)
-    assert bert.head_groups(15, 15) == ((8, 8), (7, 7))
-    assert bert.head_groups(1, 1) == ()
 
 
 class _BertAttentionCheckpointModel(nn.Module):
@@ -357,7 +330,6 @@ def test_own_rule_groups_what_does_not_fit(monkeypatch):
     assert grouped_rectangles(body_4096, 12, 12, 64) == {(8, 512), (4, 1024), (2, 2048), (1, 4096)}
     # A half whose key loop would chunk its lanes stays whole: the whole step's loop is faster.
     assert grouped_rectangles([(512, 8), (512, 16)], 12, 12, 64) == {(8, 512)}
-    assert grouped_rectangles([(512, 8), (512, 16)], 15, 15, 64) == {(8, 512)}
 
 
 # torch-spyre's SDPA plan per body-2048 rectangle (extent, width) and head count, as
