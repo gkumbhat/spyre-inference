@@ -26,10 +26,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 import torch.nn as nn
 from vllm.config import CompilationMode
-from vllm.distributed import (
-    get_tensor_model_parallel_world_size,
-    tensor_model_parallel_all_reduce,
-)
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.models.bert import (
     BertAttention,
@@ -209,9 +206,10 @@ def grouped_rectangles(
 
 def _plan_head_groups(model: nn.Module, vllm_config: VllmConfig) -> None:
     """Record on each BertAttention the rectangles to run as head groups."""
-    # Eager never inlines encoder attention. Each rank groups its own heads under the own kernel.
-    if vllm_config.compilation_config.mode != CompilationMode.STOCK_TORCH_COMPILE or (
-        get_tensor_model_parallel_world_size() > 1 and not envs.SPYRE_ENCODER_OWN_ATTN
+    # The grouped out-proj skips the all-reduce, and eager never inlines encoder attention.
+    if (
+        get_tensor_model_parallel_world_size() > 1
+        or vllm_config.compilation_config.mode != CompilationMode.STOCK_TORCH_COMPILE
     ):
         return
     from spyre_inference.v1.worker.spyre_shape_bucketer import encoder_rectangles
@@ -294,8 +292,6 @@ def _grouped_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     out = parts[0]
     for part in parts[1:]:
         out = out + part
-    if get_tensor_model_parallel_world_size() > 1:
-        out = tensor_model_parallel_all_reduce(out)
     if so.dense.bias is not None:
         out = out + so.dense.bias
     return so.LayerNorm(out + hidden_states)

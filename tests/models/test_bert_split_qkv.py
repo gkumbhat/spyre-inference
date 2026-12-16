@@ -249,6 +249,7 @@ def test_odd_head_count_groups_match_one_group(default_vllm_config, tp_group, mo
 
 
 def test_head_groups(monkeypatch):
+    monkeypatch.setattr(envs, "SPYRE_ENCODER_OWN_ATTN", False)
     assert bert.head_groups(16, 16) == ((8, 8), (8, 8))
     assert bert.head_groups(15, 15) == ()  # the planner rule keeps equal halves
     assert bert.head_groups(16, 4) == ((8, 2), (8, 2))
