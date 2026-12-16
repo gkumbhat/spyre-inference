@@ -26,7 +26,10 @@ from typing import TYPE_CHECKING, cast
 import torch
 import torch.nn as nn
 from vllm.config import CompilationMode
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.models.bert import (
     BertAttention,
@@ -49,6 +52,7 @@ from spyre_inference.models._token_type import (
 )
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     _encoder_rect_kernel,
+    encoder_attn_fits_tiled,
     encoder_attn_fits_untiled,
     encoder_attn_head_pieces,
     encoder_grid,
@@ -76,7 +80,7 @@ class _SplitQKVLinearMethod(SpyreUnquantizedLinearMethod):
     def __init__(self, sizes: list[int]) -> None:
         super().__init__()
         self.sizes = sizes
-        self.grouped = False
+        self.groups: tuple[tuple[int, int], ...] = ()
 
     def build_weight_t(self, layer: nn.Module, w: torch.Tensor) -> None:
         # Reload restores the original fused weight, then copies these processed
@@ -88,8 +92,8 @@ class _SplitQKVLinearMethod(SpyreUnquantizedLinearMethod):
             layer.register_parameter(f"{n}_weight_t", _frozen(shard.t()))
             layer.register_parameter(f"{n}_bias", None if b is None else _frozen(b))
         del layer.weight
-        if self.grouped:
-            _register_qkv_groups(layer)
+        if self.groups:
+            _register_qkv_groups(layer, self.groups)
 
 
 def split_bert_qkv(model: nn.Module) -> None:
@@ -125,6 +129,17 @@ def split_bert_qkv(model: nn.Module) -> None:
 # heads untiled, two groups with their own Q/K/V matmuls and out-proj rows keep Q, K, V out of HBM.
 # Remove once the planner picks the faster plan itself (torch-spyre/torch-spyre#6567).
 _GROUPS = 2
+
+
+def head_groups(heads: int, kv_heads: int) -> tuple[tuple[int, int], ...]:
+    """``(heads, kv_heads)`` of each head group. The own kernel takes uneven halves of an odd
+    head count; the planner rule keeps equal ones."""
+    if envs.SPYRE_ENCODER_OWN_ATTN and heads == kv_heads and heads > 1:
+        first = (heads + 1) // 2
+        return ((first, first), (heads - first, heads - first))
+    if heads % _GROUPS or kv_heads % _GROUPS:
+        return ()
+    return ((heads // _GROUPS, kv_heads // _GROUPS),) * _GROUPS
 
 
 def sdpa_plan(
@@ -165,17 +180,24 @@ def grouped_rectangles(
     rectangles, heads: int, kv_heads: int, head_dim: int
 ) -> frozenset[tuple[int, int]]:
     """The ``(width, extent)`` of each ``(extent, width)`` rectangle that head groups untile."""
-    if heads % _GROUPS or kv_heads % _GROUPS:
+    groups = head_groups(heads, kv_heads)
+    if not groups:
         return frozenset()
     if envs.SPYRE_ENCODER_OWN_ATTN:
         # Our own rule, not the planner's plan: group every rectangle that does not fit untiled,
-        # except one lane the kernel splits by heads itself. Each group then runs untiled where it
-        # fits and as a key loop otherwise.
+        # except one lane the kernel splits by heads itself, where the larger group fits untiled
+        # or loops over keys on every lane at once. A group whose loop chunks its lanes is slower
+        # than the whole step's loop.
+        h, kv = groups[0]
         return frozenset(
             (width, extent)
             for extent, width in rectangles
             if not encoder_attn_fits_untiled(width, extent, heads, kv_heads)
             and not encoder_attn_head_pieces(width, extent, heads, kv_heads)
+            and (
+                encoder_attn_fits_untiled(width, extent, h, kv)
+                or encoder_attn_fits_tiled(width, extent, h, kv, head_dim)
+            )
         )
     return frozenset(
         (width, extent)
@@ -187,10 +209,9 @@ def grouped_rectangles(
 
 def _plan_head_groups(model: nn.Module, vllm_config: VllmConfig) -> None:
     """Record on each BertAttention the rectangles to run as head groups."""
-    # The grouped out-proj skips the all-reduce, and eager never inlines encoder attention.
-    if (
-        get_tensor_model_parallel_world_size() > 1
-        or vllm_config.compilation_config.mode != CompilationMode.STOCK_TORCH_COMPILE
+    # Eager never inlines encoder attention. Each rank groups its own heads under the own kernel.
+    if vllm_config.compilation_config.mode != CompilationMode.STOCK_TORCH_COMPILE or (
+        get_tensor_model_parallel_world_size() > 1 and not envs.SPYRE_ENCODER_OWN_ATTN
     ):
         return
     from spyre_inference.v1.worker.spyre_shape_bucketer import encoder_rectangles
@@ -207,27 +228,36 @@ def _plan_head_groups(model: nn.Module, vllm_config: VllmConfig) -> None:
         logger.warning_once("Encoder head groups disabled: %r", e)
 
 
-def _register_qkv_groups(proj: nn.Module) -> None:
+def _group_slices(groups: tuple[tuple[int, int], ...], index: int, width: int) -> list[slice]:
+    total = sum(g[index] for g in groups)
+    edges = [0]
+    for g in groups:
+        edges.append(edges[-1] + g[index] * width // total)
+    return [slice(a, b) for a, b in zip(edges, edges[1:])]
+
+
+def _register_qkv_groups(proj: nn.Module, groups: tuple[tuple[int, int], ...]) -> None:
     for n in _QKV:
         w, b = getattr(proj, f"{n}_weight_t"), getattr(proj, f"{n}_bias")
-        width = w.shape[1] // _GROUPS
-        for g in range(_GROUPS):
-            cols = slice(g * width, (g + 1) * width)
+        for g, cols in enumerate(_group_slices(groups, 0 if n == "q" else 1, w.shape[1])):
             proj.register_parameter(f"{n}_weight_t_{g}", _frozen(w.data[:, cols]))
             proj.register_parameter(f"{n}_bias_{g}", None if b is None else _frozen(b.data[cols]))
 
 
-def _register_row_groups(dense: nn.Module) -> None:
+def _register_row_groups(dense: nn.Module, groups: tuple[tuple[int, int], ...]) -> None:
     wo = cast(torch.Tensor, dense.weight).data  # stored transposed: [q_size, hidden]
-    rows = wo.shape[0] // _GROUPS
-    for g in range(_GROUPS):
-        dense.register_parameter(f"weight_t_{g}", _frozen(wo[g * rows : (g + 1) * rows]))
+    for g, rows in enumerate(_group_slices(groups, 0, wo.shape[0])):
+        dense.register_parameter(f"weight_t_{g}", _frozen(wo[rows]))
 
 
 class _GroupedRowsLinearMethod(SpyreUnquantizedLinearMethod):
+    def __init__(self, groups: tuple[tuple[int, int], ...]) -> None:
+        super().__init__()
+        self.groups = groups
+
     def build_weight_t(self, layer: nn.Module, w: torch.Tensor) -> None:
         super().build_weight_t(layer, w)
-        _register_row_groups(layer)
+        _register_row_groups(layer, self.groups)
 
 
 def _grouped_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -239,10 +269,9 @@ def _grouped_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         or (mask.shape[0], mask.shape[-1]) not in self.spyre_group_rects
     ):
         return so(sa(hidden_states), hidden_states)
-    proj = sa.qkv_proj
-    heads, kv_heads, d = sa.num_heads // _GROUPS, sa.num_kv_heads // _GROUPS, sa.head_dim
-    out = so.dense.bias
-    for g in range(_GROUPS):
+    proj, d = sa.qkv_proj, sa.head_dim
+    parts = []
+    for g, (heads, kv_heads) in enumerate(self.spyre_head_groups):
         q, k, v = (
             spyre_linear_t(
                 hidden_states, getattr(proj, f"{n}_weight_t_{g}"), getattr(proj, f"{n}_bias_{g}")
@@ -261,7 +290,14 @@ def _grouped_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
             kv_heads,
             d,
         )
-        out = torch.matmul(a.reshape(-1, heads * d), getattr(so.dense, f"weight_t_{g}")) + out
+        parts.append(torch.matmul(a.reshape(-1, heads * d), getattr(so.dense, f"weight_t_{g}")))
+    out = parts[0]
+    for part in parts[1:]:
+        out = out + part
+    if get_tensor_model_parallel_world_size() > 1:
+        out = tensor_model_parallel_all_reduce(out)
+    if so.dense.bias is not None:
+        out = out + so.dense.bias
     return so.LayerNorm(out + hidden_states)
 
 
@@ -274,24 +310,28 @@ def _group_heads(model: nn.Module) -> None:
     for module in model.modules():
         if not isinstance(module, BertAttention) or not getattr(module, "spyre_group_rects", None):
             continue
-        proj, dense = cast(BertSelfAttention, module.self).qkv_proj, module.output.dense
+        sa = cast(BertSelfAttention, module.self)
+        proj, dense = sa.qkv_proj, module.output.dense
+        groups = head_groups(sa.num_heads, sa.num_kv_heads)
         if (
-            type(proj.quant_method) is not _SplitQKVLinearMethod
+            not groups
+            or type(proj.quant_method) is not _SplitQKVLinearMethod
             or type(dense.quant_method) is not SpyreUnquantizedLinearMethod
         ):
             continue
-        proj.quant_method.grouped = True
-        _register_qkv_groups(proj)
-        dense.quant_method = _GroupedRowsLinearMethod()
-        _register_row_groups(dense)
+        module.spyre_head_groups = groups  # ty: ignore[invalid-assignment]
+        proj.quant_method.groups = groups
+        _register_qkv_groups(proj, groups)
+        dense.quant_method = _GroupedRowsLinearMethod(groups)
+        _register_row_groups(dense, groups)
         module.forward = _grouped_forward.__get__(module)  # ty: ignore[invalid-assignment]
         rects.update(cast(frozenset, module.spyre_group_rects))
         count += 1
     if count:
         logger.info(
-            "Encoder attention of %d BertAttention layers runs as %d head groups on rectangles %s.",
+            "Encoder attention of %d BertAttention layers runs as head groups %s on rectangles %s.",
             count,
-            _GROUPS,
+            groups,
             sorted(rects),
         )
 

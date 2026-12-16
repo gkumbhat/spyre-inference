@@ -1099,9 +1099,9 @@ def test_key_block_is_the_largest_that_fits():
     assert _kv_block(2 * 1024 * 8, 1024, 64) == 512  # body 2048, half of 16 heads
     assert _kv_block(4 * 1024 * 8, 1024, 64) == 256  # body 4096: rows double, block halves
     assert _kv_block(4096 * 16, 4096, 64) is None  # would split query rows: SDPA instead
-    assert encoder_attn_fits_tiled(2048, 16, 16, 64)
-    assert not encoder_attn_fits_tiled(4096, 16, 16, 64)
-    assert encoder_attn_fits_tiled(4096, 8, 8, 64)  # one head group of the same lane
+    assert encoder_attn_fits_tiled(1, 2048, 16, 16, 64)
+    assert not encoder_attn_fits_tiled(1, 4096, 16, 16, 64)
+    assert encoder_attn_fits_tiled(1, 4096, 8, 8, 64)  # one head group of the same lane
 
 
 def test_one_lane_splits_heads_where_one_head_fits():

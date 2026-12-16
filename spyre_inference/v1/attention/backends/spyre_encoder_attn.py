@@ -242,7 +242,7 @@ def _encoder_rect_kernel(
             ],
             dim=1,
         )
-    elif own and encoder_attn_fits_tiled(extent, num_heads, num_kv_heads, head_size):
+    elif own and encoder_attn_fits_tiled(1, extent, num_heads, num_kv_heads, head_size):
         attn = _tiled_attention(q, k, v, mask, scale)
     else:
         attn = F.scaled_dot_product_attention(
@@ -318,11 +318,14 @@ def _kv_block(rows: int, extent: int, head_size: int) -> int | None:
     return None
 
 
-def encoder_attn_fits_tiled(extent: int, num_heads: int, num_kv_heads: int, head_size: int) -> bool:
-    """One lane's key block fits. Splitting a lane's query rows re-reads every key per chunk and
-    measured slower than SDPA, so a longer lane takes SDPA."""
+def encoder_attn_fits_tiled(
+    width: int, extent: int, num_heads: int, num_kv_heads: int, head_size: int
+) -> bool:
+    """A key block fits for ``width`` lanes at once. Splitting a lane's query rows re-reads every
+    key per chunk and measured slower than SDPA, so a lane for which it fails takes SDPA."""
     return (
-        num_heads == num_kv_heads and _kv_block(extent * num_heads, extent, head_size) is not None
+        num_heads == num_kv_heads
+        and _kv_block(width * extent * num_heads, extent, head_size) is not None
     )
 
 
