@@ -1106,7 +1106,8 @@ def test_key_block_is_the_largest_that_fits():
 
 def test_one_lane_splits_heads_where_one_head_fits():
     assert encoder_attn_head_pieces(1, 2048, 16, 16) == 8
-    assert encoder_attn_head_pieces(1, 2048, 12, 12) == 4
+    assert encoder_attn_head_pieces(1, 2048, 12, 12) == 6  # two heads, not the three that fit
+    assert encoder_attn_head_pieces(1, 3072, 16, 16) == 16  # two heads do not fit, one does
     assert encoder_attn_head_pieces(1, 4096, 16, 16) is None  # one head's scores do not fit
     assert encoder_attn_head_pieces(2, 1024, 16, 16) is None  # more lanes group at the projections
     assert encoder_attn_head_pieces(8, 256, 16, 16) is None  # fits whole
