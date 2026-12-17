@@ -279,17 +279,18 @@ def encoder_attn_fits_untiled(width: int, extent: int, num_heads: int, num_kv_he
 def encoder_attn_head_pieces(
     width: int, extent: int, num_heads: int, num_kv_heads: int
 ) -> int | None:
-    """Fewest equal head slices whose scores fit untiled, for one lane too big for all heads.
-    Splitting heads is cheaper than looping over keys only on one lane: with more lanes the
-    slices cost more than projection-level head groups (bert.py)."""
+    """Head slices for one lane too big for all heads: two heads each, or one if two do not
+    fit. A slice whose scores nearly fill LX (three of twelve heads at 2048) runs slower than
+    two-head slices. Splitting heads is cheaper than looping over keys only on one lane: with
+    more lanes the slices cost more than projection-level head groups (bert.py)."""
     if width != 1 or encoder_attn_fits_untiled(width, extent, num_heads, num_kv_heads):
         return None
     return next(
         (
-            p
-            for p in range(2, num_heads + 1)
-            if num_heads % p == 0
-            and encoder_attn_fits_untiled(1, extent, num_heads // p, num_kv_heads // p)
+            num_heads // n
+            for n in (2, 1)
+            if num_heads % n == 0
+            and encoder_attn_fits_untiled(1, extent, n, num_kv_heads * n // num_heads)
         ),
         None,
     )
