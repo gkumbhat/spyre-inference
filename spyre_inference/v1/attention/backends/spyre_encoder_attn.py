@@ -233,7 +233,15 @@ def _encoder_rect_kernel(
     if own and encoder_attn_fits_untiled(width, extent, num_heads, num_kv_heads):
         attn = _untiled_attention(q, k, v, mask, scale)
     elif pieces:
-        attn = _head_slice_loop(q, k, v, mask, scale, num_heads // pieces)
+        # One lane too big for plain softmax on all heads: plain softmax per slice of heads.
+        n = num_heads // pieces
+        attn = torch.cat(
+            [
+                _untiled_attention(q[:, i : i + n], k[:, i : i + n], v[:, i : i + n], mask, scale)
+                for i in range(0, num_heads, n)
+            ],
+            dim=1,
+        )
     elif own and encoder_attn_fits_tiled(1, extent, num_heads, num_kv_heads, head_size):
         attn = _tiled_attention(q, k, v, mask, scale)
     else:
@@ -293,21 +301,6 @@ def _untiled_attention(q, k, v, mask, scale):
     scores = torch.matmul(q.contiguous() * scale, k.transpose(-1, -2).contiguous()) + mask
     probs = torch.exp(scores - torch.amax(scores, dim=-1).unsqueeze(-1)).contiguous()
     return torch.matmul(probs, v) / probs.sum(dim=-1).unsqueeze(-1)
-
-
-def _head_slice_loop(q, k, v, mask, scale, heads_per_slice):
-    """Plain softmax per slice of heads, for one lane too big for all heads at once. A loop rather
-    than one written-out copy per slice, so the slice compiles once."""
-    from torch_spyre._inductor.wsr import for_each_tile
-
-    def body(carry, tiles):
-        q_blk, k_blk, v_blk, m_blk = tiles
-        return None, _untiled_attention(q_blk, k_blk, v_blk, m_blk, scale)
-
-    _, out = for_each_tile(
-        body, (q, k, v, mask), dims=(1, 1, 1, None), tile_size=heads_per_slice, out_dim=1
-    )
-    return out
 
 
 # Smallest key block of the own loop: 128 measured slower than SDPA.
