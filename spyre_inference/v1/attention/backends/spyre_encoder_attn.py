@@ -157,33 +157,44 @@ def encoder_block_mask(
     query_lens: Sequence[int],
     row_starts: Sequence[int],
     dtype: torch.dtype,
+    causal: bool = False,
 ) -> torch.Tensor:
     """Additive block-diagonal ``[width, 1, extent, extent]`` for a bin-packed grid.
 
-    Each request attends only its own rows. A pad row attends its lane's first key, so no
-    softmax row is all-masked; its output is never read.
+    Each request attends only its own rows, and with ``causal`` only those up to its own.
+    A pad row attends its lane's first key, so no softmax row is all-masked; its output
+    is never read.
     """
     neg = torch.finfo(dtype).min / 2
     mask = torch.full((width, 1, extent, extent), neg, dtype=dtype)
     mask[:, 0, :, 0] = 0
     for start, n in zip(row_starts, query_lens):
         lane, off = divmod(start, extent)
+        block = torch.zeros((n, n), dtype=dtype)
+        if causal:
+            block = block.masked_fill(torch.ones(n, n, dtype=torch.bool).triu(1), neg)
         mask[lane, 0, off : off + n, :] = neg
-        mask[lane, 0, off : off + n, off : off + n] = 0
+        mask[lane, 0, off : off + n, off : off + n] = block
     return mask
 
 
 # Segment ids per lane for the device-built block mask; a lane's pad rows take the last.
 _MASK_SEGMENTS = 64
 _segment_ids: dict[tuple[int, torch.device], torch.Tensor] = {}
+_lower_triangles: dict[tuple[int, torch.device], torch.Tensor] = {}
 
 
 @torch.compile(dynamic=False)
-def _block_mask_from_segments(seg: torch.Tensor, ids: torch.Tensor, neg: float) -> torch.Tensor:
+def _block_mask_from_segments(
+    seg: torch.Tensor, ids: torch.Tensor, neg: float, tril: torch.Tensor | None = None
+) -> torch.Tensor:
     # One-hot matmul, not seg[..., None] == seg[..., None, :]: that column broadcast has
     # no stick layout. Same-segment pairs dot to exactly 1, others to 0.
     onehot = (seg[:, None, :] == ids[None]).to(seg.dtype)
-    return ((torch.bmm(onehot.transpose(1, 2), onehot) - 1.0) * -neg).unsqueeze(1)
+    same = torch.bmm(onehot.transpose(1, 2), onehot)
+    if tril is not None:
+        same = same * tril
+    return ((same - 1.0) * -neg).unsqueeze(1)
 
 
 def encoder_block_mask_on(
@@ -193,13 +204,16 @@ def encoder_block_mask_on(
     row_starts: Sequence[int],
     dtype: torch.dtype,
     device: torch.device,
+    causal: bool = False,
 ) -> torch.Tensor:
     """``encoder_block_mask`` on ``device``. On Spyre, uploads one segment id per row and
     builds the mask there: H2D is byte-bound, and the mask is ``extent`` times larger.
     Pad rows attend each other rather than key 0; their output is never read either way."""
     lanes = Counter(start // extent for start in row_starts)
     if device.type != "spyre" or max(lanes.values()) >= _MASK_SEGMENTS:
-        return convert(encoder_block_mask(extent, width, query_lens, row_starts, dtype), device)
+        return convert(
+            encoder_block_mask(extent, width, query_lens, row_starts, dtype, causal), device
+        )
     seg = torch.full((width, extent), float(_MASK_SEGMENTS - 1), dtype=dtype)
     flat, nth = seg.view(-1), Counter()
     for start, n in zip(row_starts, query_lens):
@@ -210,8 +224,14 @@ def encoder_block_mask_on(
     if key not in _segment_ids:
         ids = torch.arange(_MASK_SEGMENTS, dtype=dtype)[:, None].expand(-1, extent)
         _segment_ids[key] = convert(ids.contiguous(), device)
+    tril = None
+    if causal:
+        if key not in _lower_triangles:
+            ones = torch.ones(extent, extent, dtype=dtype)
+            _lower_triangles[key] = convert(ones.tril().contiguous(), device)
+        tril = _lower_triangles[key]
     return _block_mask_from_segments(
-        convert(seg, device), _segment_ids[key], torch.finfo(dtype).min / 2
+        convert(seg, device), _segment_ids[key], torch.finfo(dtype).min / 2, tril
     )
 
 
@@ -640,8 +660,8 @@ def build_encoder_plan(
     upstream's ``_dummy_run`` puts the whole padded token count in ``seq_lens``.
 
     The masks are causal iff the metadata's ``apply_causal_mask`` is set. ``binpack``
-    (default ``SPYRE_ENCODER_BINPACK``) lets a batch no rectangle holds one per lane share
-    lanes before it falls back to the ragged groups.
+    (default ``SPYRE_ENCODER_BINPACK``) runs every multi-lane rectangle under a block
+    mask, several requests sharing a lane when they do not fit one per lane.
     """
     if binpack is None:
         binpack = envs.SPYRE_ENCODER_BINPACK
@@ -661,14 +681,38 @@ def build_encoder_plan(
         members.append((start, query_len, min(int(seq_lens[seq_idx]), query_len)))
 
     max_len = max((m[1] for m in members), default=0)
+    query_lens = [m[1] for m in members]
     # A dropped request shifts every later lane, and the pooler addresses rows by its
     # own cumsum over all requests, so the grid would be misaligned rather than padded.
-    rect = (
-        encoder_rectangle_for_batch(len(members), max_len, rectangles)
-        if len(members) == attn_metadata.num_seqs
-        else None
-    )
-    if rect is not None:
+    whole = len(members) == attn_metadata.num_seqs
+    rect = encoder_rectangle_for_batch(len(members), max_len, rectangles) if whole else None
+    # Bin-packing is the one path where attention is traced in: every multi-lane rectangle
+    # runs its block mask, one request per lane included, so each rectangle is one graph.
+    # A one-lane rectangle holds one request and keeps the key-pad mask.
+    packing = binpack and encoder_inline_active() and whole and all(m[2] == m[1] for m in members)
+    if packing and (rect is None or rect[1] > 1):
+        packed = (
+            (rect[0], rect[1], encoder_lane_starts(len(members), rect[0]))
+            if rect is not None
+            else encoder_pack(query_lens, [r for r in rectangles if r[1] > 1])
+        )
+        if packed is not None:
+            extent, width, row_starts = packed
+            return EncoderRectPlan(
+                extent=extent,
+                width=width,
+                mask=encoder_block_mask_on(
+                    extent, width, query_lens, row_starts, dtype, device, causal
+                ),
+                query_lens=query_lens,
+                row_starts=row_starts,
+            )
+        # Admission keeps every step packable, so this ragged step compiles unwarmed.
+        logger.warning_once(
+            "Encoder step of %d requests did not bin-pack; running the unwarmed ragged groups.",
+            len(members),
+        )
+    elif rect is not None:
         extent, width = rect
         # Batch-pad lanes get one attendable key, not zero: an all-masked query row
         # NaNs inside SDPA's softmax. Their output is never read.
@@ -677,30 +721,7 @@ def build_encoder_plan(
             extent=extent,
             width=width,
             mask=convert(encoder_key_pad_mask(extent, kv_lens, dtype, causal), device),
-            query_lens=[m[1] for m in members],
-        )
-    # Bin-packing: a batch too wide for one request per lane shares lanes instead of
-    # taking the ragged groups. Bidirectional only (the block mask has no causal form),
-    # and only where attention is traced in, the one path that warms the block mask.
-    packed = (
-        # Not into a one-lane rectangle: attention there grows with the square of the body.
-        encoder_pack([m[1] for m in members], [r for r in rectangles if r[1] > 1])
-        if binpack
-        and not causal
-        and encoder_inline_active()
-        and len(members) == attn_metadata.num_seqs
-        and all(m[2] == m[1] for m in members)
-        else None
-    )
-    if packed is not None:
-        extent, width, row_starts = packed
-        query_lens = [m[1] for m in members]
-        return EncoderRectPlan(
-            extent=extent,
-            width=width,
-            mask=encoder_block_mask_on(extent, width, query_lens, row_starts, dtype, device),
             query_lens=query_lens,
-            row_starts=row_starts,
         )
 
     by_extent: dict[int, list[tuple[int, int, int]]] = {}
@@ -765,7 +786,7 @@ def forced_rect_plan(
 
 
 def forced_packed_plan(
-    extent: int, width: int, dtype: torch.dtype, device: torch.device
+    extent: int, width: int, dtype: torch.dtype, device: torch.device, causal: bool
 ) -> EncoderRectPlan:
     """Warmup's bin-packed variant of a rectangle: the same identity grid under a
     block-diagonal mask, whose shape is what the traced block graph keys on."""
@@ -773,7 +794,7 @@ def forced_packed_plan(
     return EncoderRectPlan(
         extent=extent,
         width=width,
-        mask=encoder_block_mask_on(extent, width, lens, starts, dtype, device),
+        mask=encoder_block_mask_on(extent, width, lens, starts, dtype, device, causal),
         query_lens=lens,
         row_starts=starts,
     )
@@ -802,7 +823,7 @@ def plan_encoder_step(
         causal.add(encoder_md.apply_causal_mask)
         if encoder_md.encoder_plan is None:
             if forced_rect is not None and forced_packed:
-                plan = forced_packed_plan(*forced_rect, dtype, device)
+                plan = forced_packed_plan(*forced_rect, dtype, device, encoder_md.apply_causal_mask)
             elif forced_rect is not None:
                 plan = forced_rect_plan(*forced_rect, dtype, device, encoder_md.apply_causal_mask)
             else:

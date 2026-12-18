@@ -15,7 +15,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.sched.request_queue import FCFSRequestQueue
 from vllm.v1.core.sched.scheduler import Scheduler
 
 from spyre_inference import envs
@@ -40,17 +39,14 @@ class TorchSpyreScheduler(Scheduler):
             if self.vllm_config.model_config.runner_type == "pooling"
             else envs.SPYRE_MAX_NUM_PARTIAL_PREFILLS
         )
-        # Bin-packing admission (SPYRE_ENCODER_BINPACK): the rectangles a step may pack into.
+        # Bin-packing admission (SPYRE_ENCODER_BINPACK): the multi-lane rectangles and the
+        # bodies a step pads to.
         self._pack_rectangles: list[tuple[int, int]] = []
-        import os  # EXPERIMENT ONLY: T16 admission ablation, remove before review
-
-        if (
-            self.vllm_config.model_config.runner_type == "pooling"
-            and envs.SPYRE_ENCODER_BINPACK
-            and os.getenv("T16_NO_ADMIT") != "1"
-        ):
+        self._pack_bodies: tuple[int, ...] = ()
+        if self.vllm_config.model_config.runner_type == "pooling" and envs.SPYRE_ENCODER_BINPACK:
             tables = encoder_shape_tables(self.vllm_config)
             self._pack_rectangles = [r for r in tables.rectangles if r[1] > 1]
+            self._pack_bodies = tables.budgets
         # Upstream builds the connector before it has a scheduler to hand it.
         if isinstance(self.ec_connector, SpyreVisionSliceConnector):
             self.ec_connector.bind_scheduler(self)
@@ -62,28 +58,38 @@ class TorchSpyreScheduler(Scheduler):
         if isinstance(self.ec_connector, SpyreVisionSliceConnector):
             self.ec_connector.reset()
 
+    def _packs(self, lens: list[int]) -> bool:
+        """Whether ``lens`` bin-pack into a rectangle of the body their step pads to."""
+        total = sum(lens)
+        body = next((b for b in self._pack_bodies if b >= total), None)
+        rectangles = [r for r in self._pack_rectangles if r[0] * r[1] == body]
+        return encoder_pack(lens, rectangles) is not None
+
     def _packed_admission_cap(self) -> int | None:
-        """How many waiting requests, oldest first, still bin-pack into one rectangle.
+        """How many requests the step may hold so that it still bin-packs.
 
         Upstream admits by token budget alone, so a step can hold five 400-token requests:
-        2048 tokens, but no four 512-row lanes hold them, and the step would fall to the
-        ragged groups. Stopping at the first request that breaks the packing keeps every
-        step on the packed rectangle. Only for a fresh FCFS step: running requests
-        (chunked prefills) and other orderings keep upstream's admission.
+        2048 tokens, but no four 512-row lanes hold them. Bin-packing has no other path to
+        take, so admission stops at the first waiting request, in queue order, that breaks
+        the packing. A single request always has a rectangle.
         """
-        if (
-            not self._pack_rectangles
-            or self.running
-            or not isinstance(self.waiting, FCFSRequestQueue)
-        ):
+        if not self._pack_rectangles:
             return None
-        lens: list[int] = []
+        lens = [
+            n
+            for request in self.running
+            if (n := request.num_prompt_tokens - request.num_computed_tokens) > 0
+        ]
+        if len(lens) > 1 and not self._packs(lens):
+            return None
+        active = len(self.running)
         for request in self.waiting:
-            if len(lens) >= self.max_num_active_reqs:
+            if active >= self.max_num_active_reqs:
                 break
             lens.append(request.num_prompt_tokens - request.num_computed_tokens)
-            if len(lens) > 1 and encoder_pack(lens, self._pack_rectangles) is None:
-                return len(lens) - 1
+            if len(lens) > 1 and not self._packs(lens):
+                return active
+            active += 1
         return None
 
     def schedule(self, *args, **kwargs) -> SchedulerOutput:
