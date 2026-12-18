@@ -401,6 +401,10 @@ def encoder_rectangle_for_batch(
     return None
 
 
+# A bin-packed lane's requests take segment ids 0 .. N-1 and its pad rows the last id.
+ENCODER_LANE_SEGMENTS = 64
+
+
 def encoder_pack(
     query_lens: Sequence[int], rectangles: Sequence[tuple[int, int]]
 ) -> tuple[int, int, list[int]] | None:
@@ -409,7 +413,8 @@ def encoder_pack(
     First-fit decreasing over the rectangle's ``width`` lanes of ``extent`` rows, trying
     extents from the shortest that holds the longest request up. Several requests may share
     a lane, kept apart by a block-diagonal mask, so a batch wider than the rectangle still
-    takes it. ``row_starts`` is in request order. ``None`` when no rectangle holds it.
+    takes it, up to ``ENCODER_LANE_SEGMENTS - 1`` per lane. ``row_starts`` is in request
+    order. ``None`` when no rectangle holds it.
     """
     lens = list(query_lens)
     if not lens or min(lens) < 1:
@@ -419,13 +424,22 @@ def encoder_pack(
         if extent < lens[order[0]]:
             continue
         free = [extent] * width
+        held = [0] * width
         starts = [0] * len(lens)
         for i in order:
-            lane = next((b for b in range(width) if free[b] >= lens[i]), None)
+            lane = next(
+                (
+                    b
+                    for b in range(width)
+                    if free[b] >= lens[i] and held[b] < ENCODER_LANE_SEGMENTS - 1
+                ),
+                None,
+            )
             if lane is None:
                 break
             starts[i] = lane * extent + extent - free[lane]
             free[lane] -= lens[i]
+            held[lane] += 1
         else:
             return extent, width, starts
     return None

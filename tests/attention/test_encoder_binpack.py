@@ -58,16 +58,16 @@ def _inline(monkeypatch):
     monkeypatch.setattr(enc, "encoder_inline_active", lambda: True)
 
 
-def _attends(mask: torch.Tensor) -> torch.Tensor:
-    return mask[:, 0] == 0
+def _attends(plan) -> torch.Tensor:
+    return plan.attn_mask()[:, 0] == 0
 
 
 def test_one_request_per_lane_takes_the_block_mask():
     plan = _plan([300, 200], [(512, 4), (2048, 1)])
     assert isinstance(plan, enc.EncoderRectPlan)
     assert (plan.extent, plan.width, plan.row_starts) == (512, 4, [0, 512])
-    assert plan.mask.shape == (4, 1, 512, 512)
-    attends = _attends(plan.mask)
+    assert plan.mask is None and plan.attn_mask().shape == (4, 1, 512, 512)
+    attends = _attends(plan)
     assert attends[0, :300, :300].all() and not attends[0, :300, 300:].any()
     assert attends[1, :200, :200].all() and not attends[1, :200, 200:].any()
 
@@ -82,7 +82,7 @@ def test_batch_wider_than_the_rectangle_shares_lanes():
     plan = _plan([5, 3, 4], [(8, 2)])
     assert isinstance(plan, enc.EncoderRectPlan)
     assert plan.row_starts == [0, 5, 8]
-    attends = _attends(plan.mask)
+    attends = _attends(plan)
     assert attends[0, 5:8, 5:8].all() and not attends[0, 5:8, :5].any()
     assert not attends[0, :5, 5:8].any()
 
@@ -90,7 +90,7 @@ def test_batch_wider_than_the_rectangle_shares_lanes():
 def test_causal_batch_packs_under_a_causal_block_mask():
     plan = _plan([5, 3, 4], [(8, 2)], causal=True)
     assert isinstance(plan, enc.EncoderRectPlan)
-    attends = _attends(plan.mask)
+    attends = _attends(plan)
     lower = torch.ones(3, 3, dtype=torch.bool).tril()
     assert torch.equal(attends[0, 5:8, 5:8], lower)
     assert not attends[0, 5:8, :5].any()
@@ -102,19 +102,33 @@ def test_unpackable_step_falls_back_to_ragged_groups():
     assert isinstance(plan, list)
 
 
+def test_a_lane_holds_one_segment_id_fewer_than_the_table():
+    from spyre_inference.v1.worker.spyre_shape_bucketer import (
+        ENCODER_LANE_SEGMENTS,
+        encoder_pack,
+    )
+
+    full = ENCODER_LANE_SEGMENTS - 1
+    assert encoder_pack([1] * full, [(64, 2)]) is not None
+    starts = encoder_pack([1] * (full + 1), [(64, 2)])[2]
+    assert max(sum(1 for s in starts if s // 64 == lane) for lane in (0, 1)) == full
+    assert encoder_pack([1] * (2 * full + 1), [(64, 2)]) is None
+
+
 @pytest.mark.skipif(not spyre_available(), reason="needs a Spyre device")
 @pytest.mark.parametrize("causal", [False, True])
 def test_device_block_mask_matches_the_host(causal):
     extent, width, lens, starts = 128, 4, [100, 28, 64, 40, 80], [0, 100, 128, 192, 256]
     host = enc.encoder_block_mask(extent, width, lens, starts, torch.float16, causal)
-    device = enc.encoder_block_mask_on(
+    segments = enc.encoder_block_segments(
         extent, width, lens, starts, torch.float16, torch.device("spyre"), causal
-    ).cpu()
+    )
+    device = torch.compile(enc.segment_block_mask, dynamic=False)(*segments).cpu()
     real = torch.zeros(width * extent, dtype=torch.bool)
     for start, n in zip(starts, lens):
         real[start : start + n] = True
     rows = real.view(width, extent)
-    # Pad rows differ by design (key 0 on the host, each other on the device).
+    # Pad rows differ by design (key 0 on the host, each other here).
     torch.testing.assert_close(device[:, 0][rows], host[:, 0][rows])
 
 
