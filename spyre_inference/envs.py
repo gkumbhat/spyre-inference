@@ -94,10 +94,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # declared and every step runs the ragged groups, all of them warmed. For measuring the
     # two paths on the same configuration; off by default.
     "SPYRE_ENCODER_RAGGED": lambda: bool(int(os.getenv("SPYRE_ENCODER_RAGGED", "0"))),
-    # When "1", an encoder batch with more requests than a rectangle has lanes is bin-packed
-    # into the rectangle (several requests per lane, block-diagonal mask) instead of taking
-    # the ragged groups, and pooling admission stops at the first request that no longer
-    # packs. Off by default.
+    # When "1", encoder rectangles start at extent 512 and an encoder batch with more
+    # requests than lanes is bin-packed into its body's packing rectangle (several requests
+    # per lane, block-diagonal mask) instead of taking ragged groups, none of which are
+    # declared. Pooling admission stops at the first request that no longer fits, and an
+    # unset max_num_seqs is no longer capped at the longest extent's lanes. Off by default.
     "SPYRE_ENCODER_BINPACK": lambda: bool(int(os.getenv("SPYRE_ENCODER_BINPACK", "0"))),
     # Core cap for the attention compile only, leaving the rest of the model on all 32.
     # "0" (default) lets the LX path pick its own cap and leaves the others uncapped.

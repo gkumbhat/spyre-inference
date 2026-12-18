@@ -444,3 +444,40 @@ def test_dispatch_stats_count_each_path():
     stats = state.dispatch_stats
     assert (stats.rect_steps, stats.ragged_steps) == (1, 1)
     assert (stats.real_tokens, stats.body_rows, stats.seqs) == (10, _BUDGET + 5, 4)
+
+
+class TestBinpackedSteps:
+    """``SPYRE_ENCODER_BINPACK`` with attention traced in: a batch that fits one request per
+    lane keeps the key-pad mask, a wider one shares the packing rectangle's lanes."""
+
+    @pytest.fixture(autouse=True)
+    def _binpack(self, monkeypatch):
+        from spyre_inference.v1.attention.backends import spyre_encoder_attn as enc
+
+        monkeypatch.setenv("SPYRE_ENCODER_BINPACK", "1")
+        monkeypatch.setattr(enc, "encoder_inline_active", lambda: True)
+
+    def _state(self, max_num_seqs: int = 32):
+        return _state(max_model_len=512, max_num_seqs=max_num_seqs, max_num_batched_tokens=2048)
+
+    def test_four_requests_lie_one_per_lane_under_the_key_pad_mask(self):
+        state = self._state()
+        _step(state, make_input_batch([300, 200, 100, 50], num_tokens_after_padding=2048))
+        assert state.encoder_plan.grid == (512, 4, [300, 200, 100, 50], [0, 512, 1024, 1536])
+        assert state.encoder_plan.attn_plan.mask.shape == (4, 1, 1, 512)
+
+    def test_five_requests_share_lanes_under_the_block_mask(self):
+        state = self._state()
+        lens = [300, 200, 100, 50, 40]
+        _, inputs = _step(state, make_input_batch(lens, num_tokens_after_padding=2048))
+        assert state.encoder_plan.grid == (512, 4, lens, [0, 300, 512, 612, 662])
+        assert state.encoder_plan.attn_plan.mask.shape == (4, 1, 512, 512)
+        assert inputs["input_ids"][300:500].tolist() == list(range(301, 501))
+
+    def test_a_rectangle_without_packing_cannot_be_forced_packed(self):
+        state = self._state(max_num_seqs=4)
+        with (
+            pytest.raises(ValueError, match="not a packing rectangle"),
+            state.forced_plan(rect=(512, 4), packed=True),
+        ):
+            pass

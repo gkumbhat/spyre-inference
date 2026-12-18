@@ -243,7 +243,7 @@ def _grouped_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     shape = grid.shape
     if shape is None or not encoder_inline_active() or shape not in self.spyre_group_rects:
         return so(sa(hidden_states), hidden_states)
-    mask = grid.attn_mask()
+    mask = grid.mask
     proj = sa.qkv_proj
     heads, kv_heads, d = sa.num_heads // _GROUPS, sa.num_kv_heads // _GROUPS, sa.head_dim
     out = so.dense.bias

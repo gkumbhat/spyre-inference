@@ -150,15 +150,16 @@ def _warm_encoder_inline_paths(runner: "SpyreModelRunnerV2", bodies: set[int]) -
     if forced_plan is None or not encoder_inline_active():
         return
     tables = encoder_shape_tables(runner.vllm_config)
-    binpack = envs.SPYRE_ENCODER_BINPACK
     for extent, width in sorted(tables.rectangles, reverse=True):
         if extent * width in bodies:
-            # Bin-packing runs a multi-lane rectangle only under its [W, 1, E, E] block
-            # mask, and a one-lane rectangle only under the key-pad mask.
-            with forced_plan(rect=(extent, width), packed=binpack and width > 1):
+            with forced_plan(rect=(extent, width)):
                 _dummy_run(runner, extent * width, skip_attn=False)
-    if binpack:
-        return  # admission keeps every step on a rectangle
+    # A packing rectangle also runs under its [W, 1, E, E] block mask, a second graph.
+    for extent, width in sorted(tables.packed, reverse=True):
+        if extent * width in bodies:
+            with forced_plan(rect=(extent, width), packed=True):
+                _dummy_run(runner, extent * width, skip_attn=False)
+    # Bin-packing declares no groups: admission keeps every step on a rectangle.
     for body, groups in tables.tier_groups:
         if groups and body in bodies:
             with forced_plan(ragged=True):

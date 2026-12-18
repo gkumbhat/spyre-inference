@@ -41,7 +41,7 @@ def _metadata(lens: list[int], causal: bool = False) -> SimpleNamespace:
     )
 
 
-def _plan(lens, rectangles, causal=False):
+def _plan(lens, rectangles, packed=(), causal=False):
     return enc.build_encoder_plan(
         _metadata(lens, causal),
         rectangles=rectangles,
@@ -49,6 +49,7 @@ def _plan(lens, rectangles, causal=False):
         device=torch.device("cpu"),
         dtype=torch.float16,
         batched=True,
+        packed_rectangles=packed,
         binpack=True,
     )
 
@@ -59,17 +60,14 @@ def _inline(monkeypatch):
 
 
 def _attends(plan) -> torch.Tensor:
-    return plan.attn_mask()[:, 0] == 0
+    return plan.mask[:, 0] == 0
 
 
-def test_one_request_per_lane_takes_the_block_mask():
-    plan = _plan([300, 200], [(512, 4), (2048, 1)])
+def test_one_request_per_lane_keeps_the_key_pad_mask():
+    plan = _plan([300, 200], [(512, 4), (2048, 1)], packed=[(512, 4)])
     assert isinstance(plan, enc.EncoderRectPlan)
-    assert (plan.extent, plan.width, plan.row_starts) == (512, 4, [0, 512])
-    assert plan.mask is None and plan.attn_mask().shape == (4, 1, 512, 512)
-    attends = _attends(plan)
-    assert attends[0, :300, :300].all() and not attends[0, :300, 300:].any()
-    assert attends[1, :200, :200].all() and not attends[1, :200, 200:].any()
+    assert (plan.extent, plan.width, plan.row_starts) == (512, 4, None)
+    assert plan.mask.shape == (4, 1, 1, 512)
 
 
 def test_one_lane_rectangle_keeps_the_key_pad_mask():
@@ -79,16 +77,17 @@ def test_one_lane_rectangle_keeps_the_key_pad_mask():
 
 
 def test_batch_wider_than_the_rectangle_shares_lanes():
-    plan = _plan([5, 3, 4], [(8, 2)])
+    plan = _plan([5, 3, 4], [(8, 2)], packed=[(8, 2)])
     assert isinstance(plan, enc.EncoderRectPlan)
     assert plan.row_starts == [0, 5, 8]
+    assert plan.mask.shape == (2, 1, 8, 8)
     attends = _attends(plan)
     assert attends[0, 5:8, 5:8].all() and not attends[0, 5:8, :5].any()
     assert not attends[0, :5, 5:8].any()
 
 
 def test_causal_batch_packs_under_a_causal_block_mask():
-    plan = _plan([5, 3, 4], [(8, 2)], causal=True)
+    plan = _plan([5, 3, 4], [(8, 2)], packed=[(8, 2)], causal=True)
     assert isinstance(plan, enc.EncoderRectPlan)
     attends = _attends(plan)
     lower = torch.ones(3, 3, dtype=torch.bool).tril()
@@ -97,8 +96,19 @@ def test_causal_batch_packs_under_a_causal_block_mask():
     assert torch.equal(attends[1, :4, :4], torch.ones(4, 4, dtype=torch.bool).tril())
 
 
+def test_only_a_packing_rectangle_shares_lanes():
+    # Without a packing rectangle the batch does not bin-pack, whatever rectangles exist.
+    assert isinstance(_plan([5, 3, 4], [(8, 2)]), list)
+
+
+def test_a_request_longer_than_the_packing_lanes_never_shares_one():
+    # 700 tokens need the 1024 lanes, which only take one request each.
+    plan = _plan([700, 100, 100], [(512, 4), (1024, 2)], packed=[(512, 4)])
+    assert isinstance(plan, list)
+
+
 def test_unpackable_step_falls_back_to_ragged_groups():
-    plan = _plan([400] * 5, [(512, 4)])
+    plan = _plan([400] * 5, [(512, 4)], packed=[(512, 4)])
     assert isinstance(plan, list)
 
 
@@ -120,10 +130,9 @@ def test_a_lane_holds_one_segment_id_fewer_than_the_table():
 def test_device_block_mask_matches_the_host(causal):
     extent, width, lens, starts = 128, 4, [100, 28, 64, 40, 80], [0, 100, 128, 192, 256]
     host = enc.encoder_block_mask(extent, width, lens, starts, torch.float16, causal)
-    segments = enc.encoder_block_segments(
+    device = enc.encoder_block_mask_on(
         extent, width, lens, starts, torch.float16, torch.device("spyre"), causal
-    )
-    device = torch.compile(enc.segment_block_mask, dynamic=False)(*segments).cpu()
+    ).cpu()
     real = torch.zeros(width * extent, dtype=torch.bool)
     for start, n in zip(starts, lens):
         real[start : start + n] = True
@@ -132,26 +141,38 @@ def test_device_block_mask_matches_the_host(causal):
     torch.testing.assert_close(device[:, 0][rows], host[:, 0][rows])
 
 
-def _admission(running, waiting, rectangles, bodies, max_active=32):
+def _admission(running, waiting, rectangles, packed, bodies, max_active=32):
     scheduler = TorchSpyreScheduler.__new__(TorchSpyreScheduler)
     request = lambda n: SimpleNamespace(num_prompt_tokens=n, num_computed_tokens=0)  # noqa: E731
     scheduler.running = [request(n) for n in running]
     scheduler.waiting = [request(n) for n in waiting]
     scheduler.max_num_active_reqs = max_active
-    scheduler._pack_rectangles = [r for r in rectangles if r[1] > 1]
+    scheduler._lane_rectangles = list(rectangles)
+    scheduler._pack_rectangles = list(packed)
     scheduler._pack_bodies = bodies
     return scheduler._packed_admission_cap()
 
 
 def test_admission_packs_into_the_body_the_step_pads_to():
     # Five 400s fit a 4096-row (512, 8) but pad to the 2048-row body, whose (512, 4) holds four.
-    rectangles = [(512, 4), (256, 8), (512, 8), (1024, 4)]
-    assert _admission([], [400] * 5, rectangles, (2048, 4096)) == 4
+    rectangles = [(512, 4), (512, 8), (1024, 4)]
+    assert _admission([], [400] * 5, rectangles, [(512, 4), (512, 8)], (2048, 4096)) == 4
 
 
 def test_admission_counts_running_requests():
-    assert _admission([500], [500, 500, 500, 100], [(512, 4)], (2048,)) == 4
+    assert _admission([500], [500, 500, 500, 100], [(512, 4)], [(512, 4)], (2048,)) == 4
 
 
 def test_admission_leaves_a_packable_queue_alone():
-    assert _admission([], [100] * 8, [(512, 4)], (2048,)) is None
+    assert _admission([], [100] * 8, [(512, 4)], [(512, 4)], (2048,)) is None
+
+
+def test_admission_without_a_packing_rectangle_keeps_one_request_per_lane():
+    assert _admission([], [100] * 8, [(512, 4)], [], (2048,)) == 4
+
+
+def test_admission_lets_long_requests_lie_one_per_lane():
+    # Two 1500s take the (2048, 2) lanes of the 4096 body; a 900 then has no lane left and is
+    # too long for the packing lanes.
+    rectangles = [(512, 4), (2048, 1), (512, 8), (2048, 2)]
+    assert _admission([], [1500, 1500, 900], rectangles, [(512, 4), (512, 8)], (2048, 4096)) == 2

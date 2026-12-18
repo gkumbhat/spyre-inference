@@ -71,6 +71,7 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
         super().__init__(vllm_config, model, encoder_cache, device, spyre_device)
         tables = encoder_shape_tables(vllm_config)
         self._rectangles = list(tables.rectangles)
+        self._packed = list(tables.packed)
         # Per body, ascending. A step padded to 2048 must not use the 8192 caps.
         self._width_caps_by_rows = {
             body: group_width_caps(groups) for body, groups in tables.tier_groups
@@ -104,6 +105,8 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
         dummy batch's own shape."""
         if rect is not None and rect not in self._rectangles:
             raise ValueError(f"{rect} is not a declared (extent, width): {self._rectangles}")
+        if packed and rect not in self._packed:
+            raise ValueError(f"{rect} is not a packing rectangle: {self._packed}")
         previous = self._forced_rect, self._force_ragged, self._forced_packed
         self._forced_rect, self._force_ragged, self._forced_packed = rect, ragged, packed
         try:
@@ -160,20 +163,20 @@ class SpyreEncoderOnlyModelState(SpyreModelStateMixin, EncoderOnlyModelState):
             body = extent * width
             if rows != body:
                 raise RuntimeError(f"forced {self._forced_rect} needs {body} rows, got {rows}")
+
         # A rectangle is its body. A 2048 or 4096 step on an 8K model still has one;
         # offering the whole ladder would lay a short grid over a longer buffer.
-        rectangles = (
-            []
-            if self._force_ragged
-            else [(length, batch) for length, batch in self._rectangles if length * batch == rows]
-        )
+        def of_body(declared: list[tuple[int, int]]) -> list[tuple[int, int]]:
+            return [] if self._force_ragged else [r for r in declared if r[0] * r[1] == rows]
+
         attn_plan = plan_encoder_step(
             attn_metadata.values(),
-            rectangles=rectangles,
+            rectangles=of_body(self._rectangles),
             width_cap_for=self._width_caps_for(rows),
             device=self.spyre_device,
             dtype=self._mask_dtype,
             batched=self._batched,
+            packed_rectangles=of_body(self._packed),
             forced_rect=self._forced_rect,
             forced_packed=self._forced_packed,
         )

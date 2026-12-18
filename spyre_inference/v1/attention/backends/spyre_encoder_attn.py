@@ -182,11 +182,25 @@ def encoder_block_mask(
 _segment_ids: dict[tuple[int, torch.device], torch.Tensor] = {}
 _lower_triangles: dict[tuple[int, torch.device], torch.Tensor] = {}
 
-EncoderSegments = tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]
-"""``(segment id per grid row [W, E], id table [S, E], lower triangle [E, E] or None)``."""
+
+@torch.compile(dynamic=False)
+def _block_mask_from_segments(
+    seg: torch.Tensor, ids: torch.Tensor, tril: torch.Tensor | None
+) -> torch.Tensor:
+    """The additive ``[W, 1, E, E]`` block mask from one segment id per row, its own graph.
+
+    Once per step, not inside the block graph, which would rebuild it in every layer. One-hot
+    matmul, not ``seg[..., None] == seg[..., None, :]``: that column broadcast has no stick
+    layout. Same-segment pairs dot to exactly 1, others to 0.
+    """
+    onehot = (seg[:, None, :] == ids[None]).to(seg.dtype)
+    same = torch.bmm(onehot.transpose(1, 2), onehot)
+    if tril is not None:
+        same = same * tril
+    return ((same - 1.0) * -(torch.finfo(seg.dtype).min / 2)).unsqueeze(1)
 
 
-def encoder_block_segments(
+def encoder_block_mask_on(
     extent: int,
     width: int,
     query_lens: Sequence[int],
@@ -194,10 +208,13 @@ def encoder_block_segments(
     dtype: torch.dtype,
     device: torch.device,
     causal: bool = False,
-) -> EncoderSegments:
-    """What ``segment_block_mask`` builds ``encoder_block_mask`` from, on ``device``: one id
-    per row instead of a mask ``extent`` times larger. Pad rows attend each other rather
-    than key 0; their output is never read either way."""
+) -> torch.Tensor:
+    """``encoder_block_mask`` on ``device``. On Spyre the host uploads one segment id per
+    row and the device builds the mask, which is ``extent`` times larger: the upload is
+    byte-bound and blocks the host. Pad rows attend each other rather than key 0; their
+    output is never read either way."""
+    if device.type != "spyre":
+        return encoder_block_mask(extent, width, query_lens, row_starts, dtype, causal)
     seg = torch.full((width, extent), float(ENCODER_LANE_SEGMENTS - 1), dtype=dtype)
     flat, nth = seg.view(-1), Counter()
     for start, n in zip(row_starts, query_lens):
@@ -214,22 +231,7 @@ def encoder_block_segments(
             ones = torch.ones(extent, extent, dtype=dtype)
             _lower_triangles[key] = convert(ones.tril().contiguous(), device)
         tril = _lower_triangles[key]
-    return convert(seg, device), _segment_ids[key], tril
-
-
-def segment_block_mask(
-    seg: torch.Tensor, ids: torch.Tensor, tril: torch.Tensor | None
-) -> torch.Tensor:
-    """The additive ``[W, 1, E, E]`` block mask, traced into the caller's graph.
-
-    One-hot matmul, not ``seg[..., None] == seg[..., None, :]``: that column broadcast has
-    no stick layout. Same-segment pairs dot to exactly 1, others to 0.
-    """
-    onehot = (seg[:, None, :] == ids[None]).to(seg.dtype)
-    same = torch.bmm(onehot.transpose(1, 2), onehot)
-    if tril is not None:
-        same = same * tril
-    return ((same - 1.0) * -(torch.finfo(seg.dtype).min / 2)).unsqueeze(1)
+    return _block_mask_from_segments(convert(seg, device), _segment_ids[key], tril)
 
 
 def _host_pad_head_dim(x: torch.Tensor, padded: int) -> torch.Tensor:
@@ -592,6 +594,7 @@ for _kernel in (
     _encoder_gather_kernel,
     _encoder_sdpa_kernel,
     _encoder_fused_kernel,
+    _block_mask_from_segments,
 ):
     compile_guard.watch(_kernel, f"encoder attention kernel {_kernel.__name__}")
 
@@ -602,9 +605,10 @@ class EncoderRectPlan:
 
     extent: int
     width: int
-    mask: torch.Tensor | None
-    """``[width, 1, 1, extent]`` additive key-pad (``[width, 1, extent, extent]`` when
-    causal), already on the device; ``None`` when bin-packed."""
+    mask: torch.Tensor
+    """Additive, already on the device: key-pad ``[width, 1, 1, extent]`` (``[width, 1,
+    extent, extent]`` when causal) with one request per lane, block-diagonal ``[width, 1,
+    extent, extent]`` when bin-packed."""
     query_lens: list[int]
     """Real length per request. The runner uses it to lay out the grid and, when
     packed-order pooling is needed, to compact hidden states afterwards. The ragged
@@ -612,14 +616,6 @@ class EncoderRectPlan:
     row_starts: list[int] | None = None
     """Grid row of each request when the batch is bin-packed (several per lane, the mask
     block-diagonal); ``None`` for one request per lane, at ``i * extent``."""
-    segments: EncoderSegments | None = None
-    """The bin-packed block mask's inputs, built into the block graph."""
-
-    def attn_mask(self) -> torch.Tensor:
-        if self.mask is not None:
-            return self.mask
-        assert self.segments is not None
-        return segment_block_mask(*self.segments)
 
     @property
     def starts(self) -> list[int]:
@@ -654,6 +650,7 @@ def build_encoder_plan(
     device: torch.device,
     dtype: torch.dtype,
     batched: bool,
+    packed_rectangles: Sequence[tuple[int, int]] = (),
     binpack: bool | None = None,
 ) -> EncoderRectPlan | list[EncoderGroupPlan]:
     """Choose the path for this step and build what its kernels need.
@@ -664,9 +661,10 @@ def build_encoder_plan(
     ``query_start_loc``, not ``seq_lens``: query length *is* kv length here, and
     upstream's ``_dummy_run`` puts the whole padded token count in ``seq_lens``.
 
-    The masks are causal iff the metadata's ``apply_causal_mask`` is set. ``binpack``
-    (default ``SPYRE_ENCODER_BINPACK``) runs every multi-lane rectangle under a block
-    mask, several requests sharing a lane when they do not fit one per lane.
+    The masks are causal iff the metadata's ``apply_causal_mask`` is set. One request per
+    lane runs under the key-pad mask, the cheapest at every rectangle. A batch that does not
+    fit one per lane is bin-packed (default ``SPYRE_ENCODER_BINPACK``) into one of
+    ``packed_rectangles``, several requests sharing a lane under a block mask.
     """
     if binpack is None:
         binpack = envs.SPYRE_ENCODER_BINPACK
@@ -691,34 +689,7 @@ def build_encoder_plan(
     # own cumsum over all requests, so the grid would be misaligned rather than padded.
     whole = len(members) == attn_metadata.num_seqs
     rect = encoder_rectangle_for_batch(len(members), max_len, rectangles) if whole else None
-    # Bin-packing is the one path where attention is traced in: every multi-lane rectangle
-    # runs its block mask, one request per lane included, so each rectangle is one graph.
-    # A one-lane rectangle holds one request and keeps the key-pad mask.
-    packing = binpack and encoder_inline_active() and whole and all(m[2] == m[1] for m in members)
-    if packing and (rect is None or rect[1] > 1):
-        packed = (
-            (rect[0], rect[1], encoder_lane_starts(len(members), rect[0]))
-            if rect is not None
-            else encoder_pack(query_lens, [r for r in rectangles if r[1] > 1])
-        )
-        if packed is not None:
-            extent, width, row_starts = packed
-            return EncoderRectPlan(
-                extent=extent,
-                width=width,
-                mask=None,
-                query_lens=query_lens,
-                row_starts=row_starts,
-                segments=encoder_block_segments(
-                    extent, width, query_lens, row_starts, dtype, device, causal
-                ),
-            )
-        # Admission keeps every step packable, so this ragged step compiles unwarmed.
-        logger.warning_once(
-            "Encoder step of %d requests did not bin-pack; running the unwarmed ragged groups.",
-            len(members),
-        )
-    elif rect is not None:
+    if rect is not None:
         extent, width = rect
         # Batch-pad lanes get one attendable key, not zero: an all-masked query row
         # NaNs inside SDPA's softmax. Their output is never read.
@@ -728,6 +699,27 @@ def build_encoder_plan(
             width=width,
             mask=convert(encoder_key_pad_mask(extent, kv_lens, dtype, causal), device),
             query_lens=query_lens,
+        )
+    # Bin-packing needs attention traced in: the block mask is a shape only the traced
+    # block graph was warmed for.
+    if binpack and encoder_inline_active() and whole and all(m[2] == m[1] for m in members):
+        packed = encoder_pack(query_lens, packed_rectangles)
+        if packed is not None:
+            extent, width, row_starts = packed
+            return EncoderRectPlan(
+                extent=extent,
+                width=width,
+                mask=encoder_block_mask_on(
+                    extent, width, query_lens, row_starts, dtype, device, causal
+                ),
+                query_lens=query_lens,
+                row_starts=row_starts,
+            )
+        # Admission keeps every step on a rectangle, so these groups compile on first use.
+        logger.warning_once(
+            "Encoder step of %d requests did not bin-pack; running ragged groups compiled on "
+            "first use.",
+            len(members),
         )
 
     by_extent: dict[int, list[tuple[int, int, int]]] = {}
@@ -794,16 +786,16 @@ def forced_rect_plan(
 def forced_packed_plan(
     extent: int, width: int, dtype: torch.dtype, device: torch.device, causal: bool
 ) -> EncoderRectPlan:
-    """Warmup's bin-packed variant of a rectangle: the same identity grid under a
-    block-diagonal mask, whose shape is what the traced block graph keys on."""
+    """Warmup's bin-packed variant of a packing rectangle: the same identity grid under a
+    block-diagonal mask, whose shape is what the traced block graph keys on. Building it
+    also compiles the mask graph."""
     lens, starts = [extent] * width, encoder_lane_starts(width, extent)
     return EncoderRectPlan(
         extent=extent,
         width=width,
-        mask=None,
+        mask=encoder_block_mask_on(extent, width, lens, starts, dtype, device, causal),
         query_lens=lens,
         row_starts=starts,
-        segments=encoder_block_segments(extent, width, lens, starts, dtype, device, causal),
     )
 
 
@@ -815,6 +807,7 @@ def plan_encoder_step(
     device: torch.device,
     dtype: torch.dtype,
     batched: bool,
+    packed_rectangles: Sequence[tuple[int, int]] = (),
     forced_rect: tuple[int, int] | None = None,
     forced_packed: bool = False,
 ) -> EncoderRectPlan | list[EncoderGroupPlan] | None:
@@ -841,6 +834,7 @@ def plan_encoder_step(
                     device=device,
                     dtype=dtype,
                     batched=batched,
+                    packed_rectangles=packed_rectangles,
                 )
             encoder_md.encoder_plan = plan
         else:
@@ -1134,7 +1128,7 @@ class SpyreEncoderAttentionImpl(SpyreAttentionImpl):
                 query,
                 key,
                 value,
-                plan.attn_mask(),
+                plan.mask,
                 plan.width,
                 plan.extent,
                 num_heads,
@@ -1147,7 +1141,7 @@ class SpyreEncoderAttentionImpl(SpyreAttentionImpl):
             query,
             key,
             value,
-            plan.attn_mask(),
+            plan.mask,
             plan.width,
             plan.extent,
             num_heads,
@@ -1207,8 +1201,7 @@ _ORIG_ATTENTION_FORWARD = Attention.forward
 
 class EncoderGrid:
     """This step's ``[width, 1, 1, extent]`` mask (``[width, 1, extent, extent]`` when
-    causal), or a bin-packed step's segment tensors, which ``attn_mask`` turns into its
-    block mask inside the traced graph. Both ``None`` off the rectangular path.
+    causal or bin-packed), or ``None`` off the rectangular path.
 
     ``(width, extent)`` is read from the tensors' *shape*, not off the step's plan: ``view``
     needs both as trace-time ints, and the plan is a fresh object every step, so Dynamo
@@ -1219,28 +1212,16 @@ class EncoderGrid:
 
     def __init__(self) -> None:
         self.mask: torch.Tensor | None = None
-        self.segments: torch.Tensor | None = None
-        self.segment_ids: torch.Tensor | None = None
-        self.tril: torch.Tensor | None = None
 
-    def publish(self, mask: torch.Tensor | None, segments: EncoderSegments | None = None) -> None:
+    def publish(self, mask: torch.Tensor | None) -> None:
         self.mask = mask
-        self.segments, self.segment_ids, self.tril = segments or (None, None, None)
 
     @property
     def shape(self) -> tuple[int, int] | None:
         """``(width, extent)`` of the rectangle, or ``None`` off the rectangular path."""
-        if self.mask is not None:
-            return self.mask.shape[0], self.mask.shape[-1]
-        if self.segments is not None:
-            return self.segments.shape[0], self.segments.shape[1]
-        return None
-
-    def attn_mask(self) -> torch.Tensor:
-        if self.mask is not None:
-            return self.mask
-        assert self.segments is not None and self.segment_ids is not None
-        return segment_block_mask(self.segments, self.segment_ids, self.tril)
+        if self.mask is None:
+            return None
+        return self.mask.shape[0], self.mask.shape[-1]
 
 
 _encoder_grid = EncoderGrid()
@@ -1262,10 +1243,7 @@ def publish_encoder_grid(plan: object) -> None:
     it in would make the block graph's *structure* depend on the step's group multiset --
     unbounded, and impossible to warm at startup.
     """
-    if isinstance(plan, EncoderRectPlan):
-        _encoder_grid.publish(plan.mask, plan.segments)
-    else:
-        _encoder_grid.publish(None)
+    _encoder_grid.publish(plan.mask if isinstance(plan, EncoderRectPlan) else None)
 
 
 def _spyre_encoder_attention_forward(
@@ -1294,7 +1272,7 @@ def _spyre_encoder_attention_forward(
         query.view(-1, num_heads, head_size),
         key.view(-1, num_kv_heads, head_size),
         value.view(-1, num_kv_heads, head_size),
-        _encoder_grid.attn_mask(),
+        _encoder_grid.mask,
         self.impl.scale,
         *shape,
         num_heads,

@@ -64,10 +64,20 @@ ENCODER_SEQ_ALIGNMENT = 64
 # platform reads it from here, so the cap and the tier ladder cannot drift.
 POOLING_FAST_BODY_ROWS = 2048
 
+# Bin-packing's shortest declared extent: every extent is another compiled block graph, and
+# at a 2048-row body a shorter one saves little in attention. Shorter requests share these
+# lanes instead.
+ENCODER_PACK_EXTENT = 512
+
 
 def pooling_default_max_num_seqs(max_model_len: int) -> int:
     """The max-length sequences the fast body holds: a full step fills the body and always
-    fits the rectangle at the longest extent, so the ragged path is unreachable."""
+    fits the rectangle at the longest extent, so the ragged path is unreachable.
+
+    Under ``SPYRE_ENCODER_BINPACK`` admission keeps every step on a rectangle at any batch
+    size, so it is the body's rows over the shortest aligned length instead."""
+    if envs.SPYRE_ENCODER_BINPACK:
+        return POOLING_FAST_BODY_ROWS // ENCODER_SEQ_ALIGNMENT
     return max(1, POOLING_FAST_BODY_ROWS // _align_up_pow2(max_model_len))
 
 
@@ -127,6 +137,10 @@ class EncoderShapeTables:
     """Body row counts, ascending. A step pads to the smallest one that holds it."""
     tier_groups: tuple[tuple[int, tuple[tuple[int, int], ...]], ...]
     """``(body rows, ragged groups)`` for every body, including ones with no groups."""
+    packed: tuple[tuple[int, int], ...] = ()
+    """Bin-packing ``(L, B)``, at most one per body: the rectangle whose lanes several
+    requests share under a block mask when a batch does not fit one per lane. A subset of
+    ``rectangles``. Empty unless ``SPYRE_ENCODER_BINPACK``."""
 
 
 def encoder_shape_tables(vllm_config: VllmConfig) -> EncoderShapeTables:
@@ -142,6 +156,7 @@ def encoder_shape_tables(vllm_config: VllmConfig) -> EncoderShapeTables:
         max(1, int(vllm_config.scheduler_config.max_num_seqs)),
         envs.SPYRE_ATTN_QUERY_BUCKETS,
         envs.SPYRE_ENCODER_RAGGED,
+        envs.SPYRE_ENCODER_BINPACK,
     )
 
 
@@ -152,10 +167,16 @@ def _encoder_shape_tables(
     max_num_seqs: int,
     query_buckets_override: str | None,
     ragged_only: bool = False,
+    binpack: bool = False,
 ) -> EncoderShapeTables:
     del query_buckets_override  # read from envs below; a cache key only
     lengths = _encoder_lengths(max_model_len)
     budgets = encoder_body_budgets(max_model_len, max_num_batched_tokens, max_num_seqs)
+    # Bin-packing declares no ragged groups (admission keeps every step on a rectangle) and
+    # no extent below ENCODER_PACK_EXTENT.
+    binpack = binpack and not ragged_only
+    shortest = min(ENCODER_PACK_EXTENT, lengths[-1]) if binpack else 0
+    packed: list[tuple[int, int]] = []
 
     # `budget // length`, not `min(max_num_seqs, budget // length)`: the rectangle is
     # the *physical* grid of that body. Where `max_num_seqs` is the smaller of the two,
@@ -172,15 +193,22 @@ def _encoder_shape_tables(
         usable = tuple(
             length
             for length in lengths
-            if length <= budget
+            if shortest <= length <= budget
             and budget % length == 0
             and _extent_reaches_body(length, previous, max_num_seqs)
         )
         if not ragged_only:
             rectangles.extend((length, budget // length) for length in usable)
-        tier_groups.append(
-            (budget, _encoder_groups(usable, budget, max_num_seqs, ragged_only) if usable else ())
+        # Packing pays only where a batch can outnumber the lanes, and only at the shortest
+        # extent: a block mask over longer lanes costs far more than it does over 512 rows.
+        if binpack and usable and 1 < budget // usable[0] < max_num_seqs:
+            packed.append((usable[0], budget // usable[0]))
+        groups = (
+            ()
+            if binpack or not usable
+            else _encoder_groups(usable, budget, max_num_seqs, ragged_only)
         )
+        tier_groups.append((budget, groups))
         previous = budget
 
     return EncoderShapeTables(
@@ -190,6 +218,7 @@ def _encoder_shape_tables(
         groups=tier_groups[-1][1],
         budgets=budgets,
         tier_groups=tuple(tier_groups),
+        packed=tuple(packed),
     )
 
 
