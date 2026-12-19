@@ -141,15 +141,20 @@ def test_device_block_mask_matches_the_host(causal):
     torch.testing.assert_close(device[:, 0][rows], host[:, 0][rows])
 
 
-# The kernel as a step runs it: the planner's mask built on the device, fp16, compiled.
+# The kernel as a step runs it: the planner's mask built on the device, fp16, compiled as the
+# block graph compiles it (fullgraph, which the tiled loop needs).
+_rect_kernel = torch.compile(enc._encoder_rect_kernel, dynamic=False, fullgraph=True)
+
+
 @pytest.mark.skipif(not spyre_available(), reason="needs a Spyre device")
 @pytest.mark.parametrize(
     ("lens", "rect", "heads", "causal"),
     [
         ([300, 180, 250, 200, 150, 120, 90, 60, 40, 30], (512, 4), 12, False),
+        ([300, 180, 250, 200, 150, 120, 90, 60, 40, 30], (512, 4), 16, False),  # tiled
         ([77, 9, 40, 66, 12, 77, 30, 55] * 3, (128, 16), 8, True),
     ],
-    ids=["bidirectional-512x4", "causal-128x16"],
+    ids=["bidirectional-512x4", "bidirectional-512x4-tiled", "causal-128x16"],
 )
 def test_packed_kernel_on_device_matches_each_request_alone(monkeypatch, lens, rect, heads, causal):
     from spyre_inference import envs
@@ -170,7 +175,7 @@ def test_packed_kernel_on_device_matches_each_request_alone(monkeypatch, lens, r
     extent, width = rect
     torch.manual_seed(0)
     q, k, v = (torch.randn(width * extent, heads, 64, dtype=torch.float16) for _ in range(3))
-    out = enc._encoder_rect_compiled(
+    out = _rect_kernel(
         q.to(spyre), k.to(spyre), v.to(spyre), plan.mask, 0.125, width, extent, heads, heads, 64
     ).cpu()
     for start, n in zip(plan.starts, lens):
