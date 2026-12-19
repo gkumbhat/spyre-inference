@@ -141,6 +141,46 @@ def test_device_block_mask_matches_the_host(causal):
     torch.testing.assert_close(device[:, 0][rows], host[:, 0][rows])
 
 
+# The kernel as a step runs it: the planner's mask built on the device, fp16, compiled.
+@pytest.mark.skipif(not spyre_available(), reason="needs a Spyre device")
+@pytest.mark.parametrize(
+    ("lens", "rect", "heads", "causal"),
+    [
+        ([300, 180, 250, 200, 150, 120, 90, 60, 40, 30], (512, 4), 12, False),
+        ([77, 9, 40, 66, 12, 77, 30, 55] * 3, (128, 16), 8, True),
+    ],
+    ids=["bidirectional-512x4", "causal-128x16"],
+)
+def test_packed_kernel_on_device_matches_each_request_alone(monkeypatch, lens, rect, heads, causal):
+    from spyre_inference import envs
+
+    monkeypatch.setattr(envs, "SPYRE_ENCODER_OWN_ATTN", True)
+    spyre = torch.device("spyre")
+    plan = enc.build_encoder_plan(
+        _metadata(lens, causal),
+        rectangles=[rect],
+        width_cap_for={},
+        device=spyre,
+        dtype=torch.float16,
+        batched=True,
+        packed_rectangles=[rect],
+        binpack=True,
+    )
+    assert isinstance(plan, enc.EncoderRectPlan) and plan.row_starts is not None
+    extent, width = rect
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(width * extent, heads, 64, dtype=torch.float16) for _ in range(3))
+    out = enc._encoder_rect_compiled(
+        q.to(spyre), k.to(spyre), v.to(spyre), plan.mask, 0.125, width, extent, heads, heads, 64
+    ).cpu()
+    for start, n in zip(plan.starts, lens):
+        rows = slice(start, start + n)
+        ref = torch.nn.functional.scaled_dot_product_attention(
+            *(t[rows].float().transpose(0, 1) for t in (q, k, v)), is_causal=causal, scale=0.125
+        ).transpose(0, 1)
+        torch.testing.assert_close(out[rows].float(), ref, atol=2e-2, rtol=2e-2)
+
+
 def _admission(running, waiting, rectangles, packed, bodies, max_active=32):
     scheduler = TorchSpyreScheduler.__new__(TorchSpyreScheduler)
     request = lambda n: SimpleNamespace(num_prompt_tokens=n, num_computed_tokens=0)  # noqa: E731
