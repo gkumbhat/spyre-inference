@@ -48,10 +48,9 @@ from spyre_inference.models._token_type import (
     SpyreTokenTypeModel,
 )
 from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
+    ENCODER_HEAD_GROUPS,
     _encoder_rect_kernel,
-    encoder_attn_fits_tiled,
-    encoder_attn_fits_untiled,
-    encoder_attn_head_pieces,
+    encoder_attn_form,
     encoder_grid,
     encoder_inline_active,
 )
@@ -125,7 +124,7 @@ def split_bert_qkv(model: nn.Module) -> None:
 # Head groups: where torch-spyre's SDPA planner KV-tiles a rectangle's attention but runs half the
 # heads untiled, two groups with their own Q/K/V matmuls and out-proj rows keep Q, K, V out of HBM.
 # Remove once the planner picks the faster plan itself (torch-spyre/torch-spyre#6567).
-_GROUPS = 2
+_GROUPS = ENCODER_HEAD_GROUPS
 
 
 def sdpa_plan(
@@ -169,20 +168,11 @@ def grouped_rectangles(
     if heads % _GROUPS or kv_heads % _GROUPS:
         return frozenset()
     if envs.SPYRE_ENCODER_OWN_ATTN:
-        # Our own rule, not the planner's plan: group every rectangle that does not fit untiled,
-        # except one lane the kernel splits by heads itself, where a group fits untiled or loops
-        # over keys on every lane at once. A group whose loop chunks its lanes is slower than the
-        # whole step's loop.
-        h, kv = heads // _GROUPS, kv_heads // _GROUPS
         return frozenset(
             (width, extent)
             for extent, width in rectangles
-            if not encoder_attn_fits_untiled(width, extent, heads, kv_heads)
-            and not encoder_attn_head_pieces(width, extent, heads, kv_heads)
-            and (
-                encoder_attn_fits_untiled(width, extent, h, kv)
-                or encoder_attn_fits_tiled(width, extent, h, kv, head_dim)
-            )
+            if encoder_attn_form(width, extent, heads, kv_heads, head_dim, head_groups=True)
+            == "head_groups"
         )
     return frozenset(
         (width, extent)
@@ -202,16 +192,14 @@ def _plan_head_groups(model: nn.Module, vllm_config: VllmConfig) -> None:
         return
     from spyre_inference.v1.worker.spyre_shape_bucketer import encoder_rectangles
 
-    try:
-        rects = encoder_rectangles(vllm_config)
-        for module in model.modules():
-            if isinstance(module, BertAttention):
-                sa = cast(BertSelfAttention, module.self)
-                module.spyre_group_rects = grouped_rectangles(
-                    rects, sa.num_heads, sa.num_kv_heads, sa.head_dim
-                )
-    except Exception as e:
-        logger.warning_once("Encoder head groups disabled: %r", e)
+    # No fallback on error: a failure here would silently drop these models to slower forms.
+    rects = encoder_rectangles(vllm_config)
+    for module in model.modules():
+        if isinstance(module, BertAttention):
+            sa = cast(BertSelfAttention, module.self)
+            module.spyre_group_rects = grouped_rectangles(
+                rects, sa.num_heads, sa.num_kv_heads, sa.head_dim
+            )
 
 
 def _register_qkv_groups(proj: nn.Module) -> None:

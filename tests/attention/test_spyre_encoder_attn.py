@@ -43,12 +43,16 @@ from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     build_encoder_plan,
     encoder_attn_fits_tiled,
     encoder_attn_fits_untiled,
+    encoder_attn_form,
     encoder_attn_head_pieces,
     encoder_index_dtype,
     encoder_key_pad_mask,
     encoder_row_table,
 )
-from spyre_inference.v1.worker.spyre_shape_bucketer import encoder_dense_row_indices
+from spyre_inference.v1.worker.spyre_shape_bucketer import (
+    _encoder_shape_tables,
+    encoder_dense_row_indices,
+)
 
 
 def encoder_mask(extent: int, kv_len: int, dtype: torch.dtype) -> torch.Tensor:
@@ -1143,3 +1147,56 @@ def test_untiled_rule_matches_the_planner(body):
                 extent,
                 heads,
             )
+
+
+# The forms the swept models serve with under bin-packing (max_num_seqs 32), lanes x rows. The
+# budget behind them is torch-spyre's private LX planning size, and 12 heads at 4 x 512 uses 97%
+# of it: a budget change that moves a form fails here, not silently in a benchmark.
+@pytest.mark.parametrize(
+    ("max_model_len", "max_num_batched_tokens", "heads", "head_groups", "forms"),
+    [
+        (512, 2048, 12, True, {(4, 512): "untiled"}),  # granite-embedding, bert-base-NER
+        (512, 2048, 16, True, {(4, 512): "head_groups"}),  # e5-large, roberta-large-*
+        (
+            2048,
+            2048,
+            16,
+            True,
+            {(4, 512): "head_groups", (2, 1024): "head_groups", (1, 2048): "head_slices"},
+        ),  # bge-m3, bge-reranker-v2-m3
+        (256, 2048, 12, True, {(8, 256): "untiled"}),  # all-MiniLM-L6-v2
+        (256, 2048, 16, True, {(8, 256): "untiled"}),  # all-roberta-large-v1
+        (77, 2048, 8, False, {(16, 128): "untiled"}),  # CLIP text, not BertAttention
+        (
+            8192,
+            8192,
+            16,
+            True,
+            {
+                (4, 512): "head_groups",
+                (8, 512): "head_groups",
+                (16, 512): "key_loop",
+                (2, 1024): "head_groups",
+                (4, 1024): "head_groups",
+                (8, 1024): "key_loop",
+                (1, 2048): "head_slices",
+                (2, 2048): "head_groups",
+                (4, 2048): "key_loop",
+                (1, 4096): "head_groups",
+                (2, 4096): "sdpa",
+                (1, 8192): "sdpa",
+            },
+        ),  # bge-m3 at 8K
+    ],
+    ids=["12h-512", "16h-512", "16h-2048", "12h-256", "16h-256", "clip-77", "16h-8192"],
+)
+def test_swept_models_keep_their_forms(
+    max_model_len, max_num_batched_tokens, heads, head_groups, forms
+):
+    tables = _encoder_shape_tables(max_model_len, max_num_batched_tokens, 32, None, binpack=True)
+    declared = set(tables.rectangles) | set(tables.packed)
+    got = {
+        (width, extent): encoder_attn_form(width, extent, heads, heads, 64, head_groups=head_groups)
+        for extent, width in declared
+    }
+    assert got == forms
