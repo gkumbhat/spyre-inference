@@ -481,3 +481,58 @@ class TestBinpackedSteps:
             state.forced_plan(rect=(512, 4), packed=True),
         ):
             pass
+
+    def test_a_step_that_fits_no_rectangle_runs_as_parts(self):
+        from spyre_inference.v1.worker.spyre.model_states.encoder_plan import EncoderStepParts
+        from spyre_inference.v1.worker.spyre.model_wrapper import ENCODER_PARTS
+
+        state = self._state()
+        lens = [400] * 5  # no 512-row lane holds two, and the body has four
+        attn_metadata, inputs = _step(state, make_input_batch(lens, num_tokens_after_padding=2048))
+        parts = state.encoder_plan.attn_plan
+        assert isinstance(parts, EncoderStepParts) and parts.spans == [(0, 4), (4, 5)]
+        assert state.encoder_plan.grid is None  # pooling reads the joined body, packed
+        assert all(md.encoder_plan is parts for md in attn_metadata.values())
+        first, second = inputs[ENCODER_PARTS]
+        assert first.inputs["input_ids"][512:912].tolist() == list(range(401, 801))
+        assert second.inputs["input_ids"][:400].tolist() == list(range(1601, 2001))
+        assert second.inputs["positions"][:400].tolist() == list(range(400))
+
+    def test_the_wrapper_joins_the_parts_in_request_order(self):
+        from spyre_inference.v1.worker.spyre.model_wrapper import ENCODER_PARTS, _SpyreModelWrapper
+
+        class Echo(nn.Module):
+            def forward(self, input_ids, positions, **kwargs):
+                return input_ids.to(torch.float16).unsqueeze(1)
+
+        state = self._state()
+        batch = make_input_batch([400] * 5, num_tokens_after_padding=2048)
+        _, inputs = _step(state, batch)
+        wrapper = _SpyreModelWrapper(Echo(), torch.device("cpu"), model_dtype=torch.float16)
+        # execute_model's defaults, which prepare_inputs overrides.
+        hidden = wrapper(**{"input_ids": batch.input_ids, "positions": batch.positions, **inputs})
+        assert ENCODER_PARTS in inputs and hidden.shape == (2048, 1)
+        assert hidden[:2000, 0].tolist() == list(range(1, 2001))
+        assert not hidden[2000:].any()
+
+    def test_a_split_multimodal_step_reads_each_part_from_the_step_buffer(self, monkeypatch):
+        from spyre_inference.v1.worker.spyre.model_wrapper import ENCODER_PARTS
+
+        buffer = torch.arange(2048, dtype=torch.float32).unsqueeze(1)
+        packed = buffer.clone()
+        monkeypatch.setattr(
+            EncoderOnlyModelState, "prepare_inputs_embeds", lambda self, *a: buffer, raising=False
+        )
+        state = self._state()
+        state.supports_mm_inputs = True
+        state.encoder_cache = None  # ty: ignore[invalid-assignment]
+        batch = make_input_batch([400] * 5, num_tokens_after_padding=2048)
+        _plan(state, batch)
+        state.prepare_inputs_embeds({}, batch, req_states=None)  # ty: ignore[invalid-argument-type]
+        first, second = state.prepare_inputs(batch, req_states=None)[ENCODER_PARTS]
+        # Out of order on purpose: each part was gathered before any overwrote the buffer.
+        second.before()
+        assert torch.equal(second.inputs["inputs_embeds"][:400], packed[1600:2000])
+        first.before()
+        rows = encoder_dense_row_indices([400] * 4, 512)
+        assert torch.equal(first.inputs["inputs_embeds"][rows], packed[:1600])

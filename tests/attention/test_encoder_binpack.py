@@ -192,9 +192,9 @@ def _admission(running, waiting, rectangles, packed, bodies, max_active=32):
     scheduler.running = [request(n) for n in running]
     scheduler.waiting = [request(n) for n in waiting]
     scheduler.max_num_active_reqs = max_active
-    scheduler._lane_rectangles = list(rectangles)
-    scheduler._pack_rectangles = list(packed)
-    scheduler._pack_bodies = bodies
+    scheduler._encoder_tables = SimpleNamespace(
+        rectangles=rectangles, packed=packed, budgets=bodies
+    )
     return scheduler._packed_admission_cap()
 
 
@@ -221,3 +221,29 @@ def test_admission_lets_long_requests_lie_one_per_lane():
     # too long for the packing lanes.
     rectangles = [(512, 4), (2048, 1), (512, 8), (2048, 2)]
     assert _admission([], [1500, 1500, 900], rectangles, [(512, 4), (512, 8)], (2048, 4096)) == 2
+
+
+def _tables(max_model_len, max_num_batched_tokens=2048):
+    from spyre_inference.v1.worker.spyre_shape_bucketer import _encoder_shape_tables
+
+    return _encoder_shape_tables(max_model_len, max_num_batched_tokens, 32, None, binpack=True)
+
+
+def test_a_step_admission_would_not_form_splits_into_runs_that_fit():
+    from spyre_inference.v1.worker.spyre_shape_bucketer import encoder_step_fits, encoder_step_parts
+
+    tables = _tables(512)
+    # Five 400s: no 512-row lane holds two, and the 2048-row body has four.
+    assert not encoder_step_fits([400] * 5, tables)
+    assert encoder_step_parts([400] * 5, tables) == [(0, 4), (4, 5)]
+    assert encoder_step_parts([100] * 8, tables) == [(0, 8)]  # packs whole
+
+
+def test_a_split_part_may_take_a_smaller_body():
+    from spyre_inference.v1.worker.spyre_shape_bucketer import encoder_step_fits, encoder_step_parts
+
+    tables = _tables(8192, 8192)
+    # Five 600s pad to the 4096-row body, whose 1024-row lanes hold four.
+    assert not encoder_step_fits([600] * 5, tables)
+    assert encoder_step_parts([600] * 5, tables) == [(0, 4), (4, 5)]
+    assert all(encoder_step_fits(lens, tables) for lens in ([600] * 4, [600]))

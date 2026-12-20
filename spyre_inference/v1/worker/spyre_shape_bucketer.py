@@ -474,6 +474,39 @@ def encoder_pack(
     return None
 
 
+def encoder_step_fits(lens: Sequence[int], tables: EncoderShapeTables) -> bool:
+    """Whether a step of ``lens`` lies on a rectangle of the body it pads to (the smallest
+    that holds its tokens): one request per lane, or bin-packed into that body's packing
+    rectangle. The rule admission enforces and the worker splits by."""
+    total = sum(lens)
+    body = next((b for b in tables.budgets if b >= total), None)
+    if body is None or not lens:
+        return False
+    on_body = [r for r in tables.rectangles if r[0] * r[1] == body]
+    if encoder_rectangle_for_batch(len(lens), max(lens), on_body) is not None:
+        return True
+    return encoder_pack(lens, [r for r in tables.packed if r[0] * r[1] == body]) is not None
+
+
+def encoder_step_parts(lens: Sequence[int], tables: EncoderShapeTables) -> list[tuple[int, int]]:
+    """Split a step that fits no rectangle into consecutive ``[start, stop)`` runs of requests
+    that each do, every run the longest that fits. Not the first that stops fitting: three
+    600-token requests miss the 2048-row body's two 1024-row lanes, while four take the
+    4096-row body's four. One request always fits, so the split always ends."""
+    parts: list[tuple[int, int]] = []
+    start = 0
+    while start < len(lens):
+        stop = next(
+            (s for s in range(len(lens), start, -1) if encoder_step_fits(lens[start:s], tables)),
+            None,
+        )
+        if stop is None:
+            raise ValueError(f"a {lens[start]}-token request fits no declared rectangle")
+        parts.append((start, stop))
+        start = stop
+    return parts
+
+
 def encoder_lane_starts(num_seqs: int, extent: int) -> list[int]:
     """Row starts of the one-request-per-lane grid."""
     return [seq_idx * extent for seq_idx in range(num_seqs)]

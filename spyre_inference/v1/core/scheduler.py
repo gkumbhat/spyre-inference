@@ -20,9 +20,9 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from spyre_inference import envs
 from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
 from spyre_inference.v1.worker.spyre_shape_bucketer import (
-    encoder_pack,
-    encoder_rectangle_for_batch,
+    EncoderShapeTables,
     encoder_shape_tables,
+    encoder_step_fits,
 )
 
 
@@ -43,16 +43,10 @@ class TorchSpyreScheduler(Scheduler):
             if self.vllm_config.model_config.runner_type == "pooling"
             else envs.SPYRE_MAX_NUM_PARTIAL_PREFILLS
         )
-        # Bin-packing admission (SPYRE_ENCODER_BINPACK): the rectangles, the packing ones and
-        # the bodies a step pads to.
-        self._lane_rectangles: list[tuple[int, int]] = []
-        self._pack_rectangles: list[tuple[int, int]] = []
-        self._pack_bodies: tuple[int, ...] = ()
+        # Bin-packing admission (SPYRE_ENCODER_BINPACK), by the tables the worker plans with.
+        self._encoder_tables: EncoderShapeTables | None = None
         if self.vllm_config.model_config.runner_type == "pooling" and envs.SPYRE_ENCODER_BINPACK:
-            tables = encoder_shape_tables(self.vllm_config)
-            self._lane_rectangles = list(tables.rectangles)
-            self._pack_rectangles = list(tables.packed)
-            self._pack_bodies = tables.budgets
+            self._encoder_tables = encoder_shape_tables(self.vllm_config)
         # Upstream builds the connector before it has a scheduler to hand it.
         if isinstance(self.ec_connector, SpyreVisionSliceConnector):
             self.ec_connector.bind_scheduler(self)
@@ -64,40 +58,30 @@ class TorchSpyreScheduler(Scheduler):
         if isinstance(self.ec_connector, SpyreVisionSliceConnector):
             self.ec_connector.reset()
 
-    def _packs(self, lens: list[int]) -> bool:
-        """Whether ``lens`` lie on a rectangle of the body their step pads to: one per lane,
-        or bin-packed into its packing rectangle."""
-        total = sum(lens)
-        body = next((b for b in self._pack_bodies if b >= total), None)
-        on_body = [r for r in self._lane_rectangles if r[0] * r[1] == body]
-        if encoder_rectangle_for_batch(len(lens), max(lens), on_body) is not None:
-            return True
-        packing = [r for r in self._pack_rectangles if r[0] * r[1] == body]
-        return encoder_pack(lens, packing) is not None
-
     def _packed_admission_cap(self) -> int | None:
         """How many requests the step may hold so that it still lies on a rectangle.
 
         Upstream admits by token budget alone, so a step can hold five 400-token requests:
-        2048 tokens, but no four 512-row lanes hold them. Bin-packing has no other path to
-        take, so admission stops at the first waiting request, in queue order, that breaks
-        the packing. A single request always has a rectangle.
+        2048 tokens, but no four 512-row lanes hold them. The worker would split such a step
+        into several forwards, so admission stops at the first waiting request, in queue
+        order, that breaks the packing. A single request always has a rectangle.
         """
-        if not self._lane_rectangles:
+        tables = self._encoder_tables
+        if tables is None:
             return None
         lens = [
             n
             for request in self.running
             if (n := request.num_prompt_tokens - request.num_computed_tokens) > 0
         ]
-        if len(lens) > 1 and not self._packs(lens):
+        if len(lens) > 1 and not encoder_step_fits(lens, tables):
             return None
         active = len(self.running)
         for request in self.waiting:
             if active >= self.max_num_active_reqs:
                 break
             lens.append(request.num_prompt_tokens - request.num_computed_tokens)
-            if len(lens) > 1 and not self._packs(lens):
+            if len(lens) > 1 and not encoder_step_fits(lens, tables):
                 return active
             active += 1
         return None
