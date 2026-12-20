@@ -29,10 +29,12 @@ from spyre_testing_plugin.pytest_plugin import spyre_device_count
 
 from spyre_inference.v1.worker.spyre_shape_bucketer import _encoder_shape_tables, encoder_pack
 
-# CLS (granite) and MEAN (MiniLM, generic pooling on packed steps); both 32-wide heads.
+# CLS (granite) and MEAN (MiniLM, e5, generic pooling on packed steps). granite and MiniLM have
+# 32-wide heads padded to 64; e5-large's 16 heads run as two 8-head groups under the block mask.
 MODELS = {
     "ibm-granite/granite-embedding-30m-english": "9b5b096411652ec1189c68fcfb90d0a82c5b45af",
     "sentence-transformers/all-MiniLM-L6-v2": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+    "intfloat/multilingual-e5-large": "3d7cfbdacd47fdda877c5cd8a79fbcc4f2a574f3",
 }
 MAX_NUM_SEQS = 32
 
