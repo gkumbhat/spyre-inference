@@ -43,12 +43,16 @@ from spyre_inference.v1.attention.backends.spyre_encoder_attn import (
     build_encoder_plan,
     encoder_attn_fits_tiled,
     encoder_attn_fits_untiled,
+    encoder_attn_form,
     encoder_attn_head_pieces,
     encoder_index_dtype,
     encoder_key_pad_mask,
     encoder_row_table,
 )
-from spyre_inference.v1.worker.spyre_shape_bucketer import encoder_dense_row_indices
+from spyre_inference.v1.worker.spyre_shape_bucketer import (
+    _encoder_shape_tables,
+    encoder_dense_row_indices,
+)
 
 
 def encoder_mask(extent: int, kv_len: int, dtype: torch.dtype) -> torch.Tensor:
@@ -1143,3 +1147,70 @@ def test_untiled_rule_matches_the_planner(body):
                 extent,
                 heads,
             )
+
+
+# Swept models' forms at main's default max_num_seqs, lanes x rows: a change to torch-spyre's
+# private LX budget that moves one fails here.
+_SHORT_LANES = {(8, 256): "untiled", (16, 128): "untiled", (32, 64): "untiled"}
+
+
+@pytest.mark.parametrize(
+    ("max_model_len", "max_num_batched_tokens", "max_num_seqs", "heads", "head_groups", "forms"),
+    [
+        (512, 2048, 4, 12, True, {(4, 512): "untiled", **_SHORT_LANES}),  # granite, bert-base-NER
+        (
+            512,
+            2048,
+            4,
+            16,
+            True,
+            {(4, 512): "head_groups", **_SHORT_LANES},
+        ),  # e5-large, roberta-large
+        (
+            2048,
+            2048,
+            4,
+            16,
+            True,
+            {
+                (4, 512): "head_groups",
+                (2, 1024): "head_groups",
+                (1, 2048): "head_slices",
+                **_SHORT_LANES,
+            },
+        ),  # bge-m3, bge-reranker-v2-m3
+        (256, 2048, 8, 12, True, _SHORT_LANES),  # all-MiniLM-L6-v2
+        (256, 2048, 8, 16, True, _SHORT_LANES),  # all-roberta-large-v1
+        (77, 2048, 16, 8, False, {(16, 128): "untiled", (32, 64): "untiled"}),  # CLIP text
+        (
+            8192,
+            8192,
+            4,
+            16,
+            True,
+            {
+                (4, 512): "head_groups",
+                (2, 1024): "head_groups",
+                (4, 1024): "head_groups",
+                (1, 2048): "head_slices",
+                (2, 2048): "head_groups",
+                (4, 2048): "key_loop",
+                (1, 4096): "head_groups",
+                (2, 4096): "sdpa",
+                (1, 8192): "sdpa",
+                **_SHORT_LANES,
+            },
+        ),  # bge-m3 at 8K
+    ],
+    ids=["12h-512", "16h-512", "16h-2048", "12h-256", "16h-256", "clip-77", "16h-8192"],
+)
+def test_swept_models_keep_their_forms(
+    max_model_len, max_num_batched_tokens, max_num_seqs, heads, head_groups, forms
+):
+    # CLIP's text attention is not BertAttention, so it gets no head groups.
+    tables = _encoder_shape_tables(max_model_len, max_num_batched_tokens, max_num_seqs, None)
+    got = {
+        (width, extent): encoder_attn_form(width, extent, heads, heads, 64, head_groups=head_groups)
+        for extent, width in tables.rectangles
+    }
+    assert got == forms

@@ -42,7 +42,7 @@ import types
 import weakref
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import ClassVar, cast
+from typing import ClassVar, Literal, cast
 
 import torch
 import torch.nn.functional as F
@@ -229,12 +229,12 @@ def _encoder_rect_kernel(
     k = key.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
     v = value.view(width, extent, num_kv_heads, head_size).transpose(1, 2)
     own = envs.SPYRE_ENCODER_OWN_ATTN and mask is not None
-    pieces = encoder_attn_head_pieces(width, extent, num_heads, num_kv_heads) if own else None
-    if own and encoder_attn_fits_untiled(width, extent, num_heads, num_kv_heads):
+    form = encoder_attn_form(width, extent, num_heads, num_kv_heads, head_size) if own else "sdpa"
+    if form == "untiled":
         attn = _untiled_attention(q, k, v, mask, scale)
-    elif pieces:
+    elif form == "head_slices":
         # One lane too big for plain softmax on all heads: plain softmax per slice of heads.
-        n = num_heads // pieces
+        n = num_heads // cast(int, encoder_attn_head_pieces(width, extent, num_heads, num_kv_heads))
         attn = torch.cat(
             [
                 _untiled_attention(q[:, i : i + n], k[:, i : i + n], v[:, i : i + n], mask, scale)
@@ -242,7 +242,7 @@ def _encoder_rect_kernel(
             ],
             dim=1,
         )
-    elif own and encoder_attn_fits_tiled(1, extent, num_heads, num_kv_heads, head_size):
+    elif form == "key_loop":
         attn = _tiled_attention(q, k, v, mask, scale)
     else:
         attn = F.scaled_dot_product_attention(
@@ -265,6 +265,42 @@ def _lx_score_elements(per_row: int = 0) -> int:
     from torch_spyre._inductor.scratchpad.allocator import _lx_planning_size
 
     return config.sencores * _lx_planning_size() // 2 - per_row
+
+
+# Head groups split a layer's projections in two (models/bert.py).
+ENCODER_HEAD_GROUPS = 2
+
+EncoderAttnForm = Literal["untiled", "head_slices", "head_groups", "key_loop", "sdpa"]
+
+
+def encoder_attn_form(
+    width: int,
+    extent: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_size: int,
+    *,
+    head_groups: bool = False,
+) -> EncoderAttnForm:
+    """The form that attends a rectangle under ``SPYRE_ENCODER_OWN_ATTN``, first that holds:
+    all heads plain where the scores fit on chip; head slices on one lane too big for that;
+    head groups where the layer can split its projections (``head_groups``) and half the heads
+    fit plain or loop on every lane at once; the key loop; else SDPA. The kernel asks without
+    ``head_groups``: a group runs it on its own half of the heads."""
+    if encoder_attn_fits_untiled(width, extent, num_heads, num_kv_heads):
+        return "untiled"
+    if encoder_attn_head_pieces(width, extent, num_heads, num_kv_heads):
+        return "head_slices"
+    g = ENCODER_HEAD_GROUPS
+    if head_groups and num_heads % g == 0 and num_kv_heads % g == 0:
+        h, kv = num_heads // g, num_kv_heads // g
+        if encoder_attn_fits_untiled(width, extent, h, kv) or encoder_attn_fits_tiled(
+            width, extent, h, kv, head_size
+        ):
+            return "head_groups"
+    if encoder_attn_fits_tiled(1, extent, num_heads, num_kv_heads, head_size):
+        return "key_loop"
+    return "sdpa"
 
 
 def encoder_attn_fits_untiled(width: int, extent: int, num_heads: int, num_kv_heads: int) -> bool:
