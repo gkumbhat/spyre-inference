@@ -1150,8 +1150,8 @@ def test_untiled_rule_matches_the_planner(body):
 
 
 # The forms the swept models serve with under bin-packing (max_num_seqs 32), lanes x rows. The
-# budget behind them is torch-spyre's private LX planning size, and 12 heads at 4 x 512 uses 97%
-# of it: a budget change that moves a form fails here, not silently in a benchmark.
+# budget behind them is torch-spyre's private LX planning size, which 12 heads at 4 x 512 nearly
+# fills: a budget change that moves a form fails here, not silently in a benchmark.
 @pytest.mark.parametrize(
     ("max_model_len", "max_num_batched_tokens", "heads", "head_groups", "forms"),
     [
