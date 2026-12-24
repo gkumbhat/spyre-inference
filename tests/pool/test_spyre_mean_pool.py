@@ -39,10 +39,13 @@ def spyre_device():
     return torch.device("spyre")
 
 
-def _mean_cursor(lens: torch.Tensor, grid_extent: int | None = None):
+def _mean_cursor(
+    lens: torch.Tensor, grid_extent: int | None = None, row_starts: list[int] | None = None
+):
     class _Cursor:
         prompt_lens_cpu = lens
         spyre_grid_extent = grid_extent
+        spyre_row_starts = row_starts
 
         def is_partial_prefill(self) -> bool:
             return False
@@ -202,5 +205,6 @@ def test_rectangular_mean_step_copies_a_slotted_cursor():
     assert pool_rows_for(hidden, SpyreMeanPool(), meta, (2, 8, [3, 5], [0, 2])) is hidden
     assert isinstance(meta.pooling_cursor, SpyrePoolingCursor)
     assert meta.pooling_cursor.spyre_grid_extent == 2
+    assert meta.pooling_cursor.spyre_row_starts is None
     for f in fields:
         assert getattr(meta.pooling_cursor, f.name) is getattr(cursor, f.name)
